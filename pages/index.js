@@ -318,6 +318,9 @@ export default function Home() {
               <Icon name="pin" className="h-3.5 w-3.5 text-accent" /> Nashville, TN
             </span>
           </div>
+          <a href="/lands" className="text-sm font-medium text-white/90 hover:text-white">
+            Land by location
+          </a>
         </div>
       </header>
 
