@@ -330,6 +330,16 @@ If using Tavily-based retrieval, also configure:
 TAVILY_API_KEY=your_tavily_api_key
 ```
 
+For fuller land listings on the Lands page, add an Apify token. LandWatch, LoopNet and Crexi are then read with Apify scrapers instead of Tavily (LandSearch and Zillow still use Tavily):
+
+```env
+APIFY_API_TOKEN=your_apify_api_token
+# Optional: swap scrapers or change the per-scraper result cap (default 100)
+APIFY_LANDWATCH_ACTOR=scrapersdelight~landwatch-land-scraper
+APIFY_CRE_ACTOR=tristana~cre-loopnet-crexi-scraper
+APIFY_MAX_RESULTS=100
+```
+
 Use the pricing applicable to your selected model. These rates are used to estimate model token costs.
 
 **Security:** Never commit real API keys to a public repository. Keep `.env.local` excluded from version control.

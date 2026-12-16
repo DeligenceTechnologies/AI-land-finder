@@ -99,6 +99,47 @@ function cleanResults(results) {
     .slice(0, 35);
 }
 
+// Reads a minimum lot size from criteria such as "2+ acres", "at least 1 acre",
+// "minimum 2 acres" or "1 to 3 acres".
+function parseMinAcres(preferences) {
+  const text = preferences.toLowerCase();
+  const patterns = [
+    /(\d+(?:\.\d+)?)\s*\+\s*(?:acres?|ac)\b/,
+    /(?:at least|minimum(?: of)?|min\.?)\s*(\d+(?:\.\d+)?)\s*(?:acres?|ac)\b/,
+    /(\d+(?:\.\d+)?)\s*(?:acres?|ac)\s*(?:or more|plus|minimum)/,
+    /(\d+(?:\.\d+)?)\s*(?:to|-)\s*\d+(?:\.\d+)?\s*(?:acres?|ac)\b/,
+  ];
+  for (const pattern of patterns) {
+    const match = text.match(pattern);
+    if (match) return parseFloat(match[1]);
+  }
+  return null;
+}
+
+function parseAcres(size) {
+  const match = String(size || "").match(/(\d+(?:\.\d+)?)\+?\s*(?:acres?|ac)\b/i);
+  return match ? parseFloat(match[1]) : null;
+}
+
+// The model sometimes rates undersized lots highly, so enforce the size minimum here.
+function enforceMinAcres(bestFits, preferences) {
+  const minAcres = parseMinAcres(preferences);
+  if (!minAcres) return bestFits;
+
+  return bestFits
+    .map((item) => {
+      const acres = parseAcres(item.size);
+      if (acres === null || acres >= minAcres || Number(item.score) < 50) return item;
+      return {
+        ...item,
+        score: Math.min(Number(item.score) || 0, 45),
+        whyItMayFit: `Below the ${minAcres}-acre minimum (${acres} acres reported). ${item.whyItMayFit || ""}`.trim(),
+      };
+    })
+    .sort((a, b) => Number(b.score) - Number(a.score))
+    .map((item, index) => ({ ...item, rank: index + 1 }));
+}
+
 function calculateApproxCost(inputTokens, outputTokens) {
   const inputPerMillion = Number(process.env.OPENAI_INPUT_COST_PER_1M || 0.3);
   const outputPerMillion = Number(process.env.OPENAI_OUTPUT_COST_PER_1M || 1.2);
@@ -179,7 +220,13 @@ Your job:
 - For other user purposes, dynamically rank based on that purpose and preferences.
 - Do not include irrelevant residential estate/farm properties unless they clearly fit.
 - Do not invent exact facts. If a detail is inferred, phrase it as "likely", "appears", or "needs verification".
-- Include a score from 0 to 100.
+- Include a score from 0 to 100, using this rubric strictly:
+  - Treat explicit numeric requirements (minimum lot size, competitor distance, etc.) as hard requirements.
+  - 75-100: meets every hard requirement and most preferences based on the available evidence.
+  - 50-74: meets the hard requirements, but several preferences are weak or unconfirmed, or the lot size is not stated.
+  - 0-49: fails at least one hard requirement (for example, reported size below the stated minimum) or is a poor match for the intended use.
+  - If a property fails a hard requirement, say which one in whyItMayFit.
+- Also include weaker nearby candidates, scored honestly, so the user can compare. Do not inflate scores.
 - Output ONLY valid JSON.
 
 Return this JSON:
@@ -220,7 +267,7 @@ Return this JSON:
     const totalTokens = usage.total_tokens || 0;
 
     return res.status(200).json({
-      bestFits: parsed.bestFits || [],
+      bestFits: enforceMinAcres(parsed.bestFits || [], preferences),
       supportingNote: parsed.supportingNote || "",
       tokenUsage: {
         inputTokens,

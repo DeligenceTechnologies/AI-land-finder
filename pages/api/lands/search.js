@@ -1,5 +1,8 @@
 import { findLands, LAND_TYPES } from "@/lib/landSearch";
 
+// The map search retries busy servers for up to 90 seconds.
+export const config = { maxDuration: 120 };
+
 export default async function handler(req, res) {
   if (req.method !== "POST") return res.status(405).json({ error: "Only POST allowed" });
 
