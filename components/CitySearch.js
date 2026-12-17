@@ -22,6 +22,7 @@ export default function CitySearch({ tabs, hidden }) {
   const [view, setView] = useState("sale");
   const [searchedPlace, setSearchedPlace] = useState("");
   const [mappedSearch, setMappedSearch] = useState(null);
+  const [listingsSearch, setListingsSearch] = useState(null);
   const timer = useRef(null);
 
   useEffect(() => {
@@ -89,7 +90,8 @@ export default function CitySearch({ tabs, hidden }) {
     }
   }
 
-  async function loadListings() {
+  async function loadListings(loc = location, landTypes = types) {
+    setListingsSearch({ loc, landTypes });
     setListingsLoading(true);
     setListingsError("");
     setListings(null);
@@ -99,16 +101,17 @@ export default function CitySearch({ tabs, hidden }) {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          place: location.city || location.county || location.name.split(",")[0],
-          state: location.stateCode || location.state || "",
-          types,
+          place: loc.city || loc.county || loc.name.split(",")[0],
+          state: loc.stateCode || loc.state || "",
+          types: landTypes,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error);
+      const data = await res.json().catch(() => ({ error: `The server stopped responding (${res.status}). Try again.` }));
+      if (!res.ok || data.error) throw new Error(data.error || "Listing search failed");
       setListings(data);
     } catch (e) {
-      setListingsError(e.message || "Listing search failed");
+      // A dropped connection surfaces as a bare TypeError ("Failed to fetch").
+      setListingsError(e instanceof TypeError ? "The connection dropped before the listings came back. Try again." : e.message || "Listing search failed");
     } finally {
       setListingsLoading(false);
     }
@@ -273,6 +276,7 @@ export default function CitySearch({ tabs, hidden }) {
                 data={listings}
                 loading={listingsLoading}
                 error={listingsError}
+                onRetry={() => loadListings(listingsSearch.loc, listingsSearch.landTypes)}
                 placeName={searchedPlace}
                 channel={channel}
                 setChannel={setChannel}
@@ -327,13 +331,13 @@ function ErrorBox({ title, message, onRetry }) {
 
 const Faint = ({ children }) => <span className="text-ink-faint">{children}</span>;
 
-function ListingsPanel({ data, loading, error, placeName, channel, setChannel }) {
+function ListingsPanel({ data, loading, error, onRetry, placeName, channel, setChannel }) {
   const all = data?.listings || [];
   const channels = (data?.channels || []).filter((c) => c.count > 0);
   const rows = channel === "all" ? all : all.filter((l) => l.channel === channel);
 
   if (loading) return <Loading text={`Checking LoopNet, Crexi, LandWatch, LandSearch and Zillow for land in ${placeName}…`} />;
-  if (error) return <ErrorBox title="Listing search failed" message={error} />;
+  if (error) return <ErrorBox title="Listing search failed" message={error} onRetry={onRetry} />;
   if (!data) return null;
 
   return (
