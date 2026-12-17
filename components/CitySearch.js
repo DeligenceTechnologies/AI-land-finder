@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { LAND_TYPES, listingLinks, parcelLinks } from "@/lib/landSearch";
+import { LAND_TYPES, parcelLinks } from "@/lib/landSearch";
 import { EmptyState, Icon, Spinner } from "@/components/ui";
 
 // Search by city: land for sale from listing sites, plus land of the chosen
@@ -122,8 +122,6 @@ export default function CitySearch({ tabs, hidden }) {
   // search, or results hidden by Min acres, still show so the user can act.
   const noMapped = !loading && !error && lands?.length === 0;
   const activeView = noMapped ? "sale" : view;
-  const sources = listingLinks(location);
-  const placeName = location?.name.split(",")[0];
   const saleCount = listings?.listings?.length || 0;
   const priced = (listings?.listings || []).filter((l) => l.priceValue);
 
@@ -190,26 +188,6 @@ export default function CitySearch({ tabs, hidden }) {
               ))}
             </div>
           </div>
-
-          {sources.length > 0 && (
-            <div className="mt-5 rounded-lg border border-line bg-surface/70 p-3">
-              <div className="text-xs font-semibold text-ink-soft">Browse every listing in {placeName}</div>
-              <div className="mt-2 flex flex-wrap gap-1.5">
-                {sources.map((l) => (
-                  <a
-                    key={l.name}
-                    href={l.url}
-                    target="_blank"
-                    rel="noreferrer"
-                    title={l.note}
-                    className="rounded-md border border-line bg-surface px-2 py-1 text-xs font-medium text-primary-ink hover:border-primary"
-                  >
-                    {l.name} ↗
-                  </a>
-                ))}
-              </div>
-            </div>
-          )}
 
           <div className="mt-6 lg:mt-auto lg:pt-6">
             <button
@@ -384,7 +362,7 @@ function ListingsPanel({ data, loading, error, placeName, channel, setChannel })
 
       {all.length === 0 ? (
         <div className="mt-4">
-          <EmptyState title="No listings found" body="None of the listing sites returned land here. Try the city name, or use the Browse links in the search panel." />
+          <EmptyState title="No listings found" body="None of the listing sites returned land here. Try the city name or a nearby larger city." />
         </div>
       ) : (
         <div className="mt-4 overflow-hidden rounded-xl border border-line bg-surface">
