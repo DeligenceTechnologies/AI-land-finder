@@ -1,6 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { LAND_TYPES, parcelLinks } from "@/lib/landSearch";
 import { EmptyState, Icon, Spinner } from "@/components/ui";
+import { CHANNELS, mergeListings } from "@/lib/listingMerge";
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// Apify runs are capped at 150 s on their side; stop waiting a little after.
+const SCRAPER_WAIT_MS = 180000;
+const CHECK_EVERY_MS = 5000;
+const failure = (e) => (e instanceof TypeError ? "The connection dropped" : e.message || "Search failed");
 
 // Search by city: land for sale from listing sites, plus land of the chosen
 // types mapped in OpenStreetMap (which may not be for sale).
@@ -24,6 +31,7 @@ export default function CitySearch({ tabs, hidden }) {
   const [mappedSearch, setMappedSearch] = useState(null);
   const [listingsSearch, setListingsSearch] = useState(null);
   const timer = useRef(null);
+  const listingsRun = useRef(0);
 
   useEffect(() => {
     clearTimeout(timer.current);
@@ -90,30 +98,90 @@ export default function CitySearch({ tabs, hidden }) {
     }
   }
 
+  // Vercel stops a request after about a minute and the whole search takes
+  // longer, so it runs as short requests: one per listing site, plus Apify
+  // scraper runs that are started and then checked every few seconds. Rows show
+  // as each site answers.
   async function loadListings(loc = location, landTypes = types) {
+    const run = ++listingsRun.current;
+    const live = () => run === listingsRun.current;
     setListingsSearch({ loc, landTypes });
     setListingsLoading(true);
     setListingsError("");
     setListings(null);
     setChannel("all");
-    try {
+
+    const base = {
+      place: loc.city || loc.county || loc.name.split(",")[0],
+      state: loc.stateCode || loc.state || "",
+      types: landTypes,
+    };
+    const post = async (body) => {
       const res = await fetch("/api/lands/listings", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          place: loc.city || loc.county || loc.name.split(",")[0],
-          state: loc.stateCode || loc.state || "",
-          types: landTypes,
-        }),
+        body: JSON.stringify({ ...base, ...body }),
       });
-      const data = await res.json().catch(() => ({ error: `The server stopped responding (${res.status}). Try again.` }));
+      const data = await res.json().catch(() => ({ error: `The server returned an error (${res.status})` }));
       if (!res.ok || data.error) throw new Error(data.error || "Listing search failed");
-      setListings(data);
-    } catch (e) {
-      // A dropped connection surfaces as a bare TypeError ("Failed to fetch").
-      setListingsError(e instanceof TypeError ? "The connection dropped before the listings came back. Try again." : e.message || "Listing search failed");
+      return data;
+    };
+
+    const results = new Map();
+    const pending = new Set(CHANNELS.map((c) => c.name));
+    let aiError = null;
+    const settle = (entry) => {
+      results.set(entry.channel, entry);
+      pending.delete(entry.channel);
+      if (entry.aiError) aiError = entry.aiError;
+      if (!live()) return;
+      const entries = [...results.values()];
+      setListings({
+        listings: mergeListings(entries),
+        channels: entries.map((e) => ({ channel: e.channel, count: e.listings.length, error: e.error })),
+        aiError,
+        pending: [...pending],
+      });
+    };
+    const searchSite = (channel) =>
+      post({ action: "site", channel })
+        .catch((e) => ({ channel, listings: [], error: failure(e) }))
+        .then(settle);
+
+    // Waits for one scraper run; a channel it fails on falls back to Tavily.
+    const watch = async (scraperRun) => {
+      const giveUp = Date.now() + SCRAPER_WAIT_MS;
+      let misses = 0;
+      while (Date.now() < giveUp && misses < 3) {
+        await sleep(CHECK_EVERY_MS);
+        if (!live()) return;
+        try {
+          const r = await post({ action: "check", run: scraperRun });
+          if (!r.done) continue;
+          await Promise.all(r.entries.map((e) => (e.error || !e.listings.length ? searchSite(e.channel) : settle(e))));
+          return;
+        } catch {
+          misses += 1;
+        }
+      }
+      await Promise.all(scraperRun.channels.map(searchSite));
+    };
+
+    try {
+      const start = await post({ action: "start" }).catch(() => ({ runs: [] }));
+      const scraped = new Set(start.runs.flatMap((r) => r.channels));
+      await Promise.all([
+        ...CHANNELS.filter((c) => !scraped.has(c.name)).map((c) => searchSite(c.name)),
+        ...start.runs.map(watch),
+      ]);
+      if (!live()) return;
+      const entries = [...results.values()];
+      if (entries.every((e) => e.error)) {
+        setListings(null);
+        setListingsError(`No listing site answered: ${[...new Set(entries.map((e) => e.error))].join("; ")}`);
+      }
     } finally {
-      setListingsLoading(false);
+      if (live()) setListingsLoading(false);
     }
   }
 
@@ -223,8 +291,8 @@ export default function CitySearch({ tabs, hidden }) {
           <div aria-live="polite">
             <div className={`mb-5 grid gap-3 ${noMapped ? "grid-cols-2" : "grid-cols-3"}`}>
               {[
-                ["For sale", listingsLoading ? null : listingsError ? "—" : saleCount, "text-ink"],
-                ["With price", listingsLoading ? null : listingsError ? "—" : priced.length, "text-primary-ink"],
+                ["For sale", listingsLoading && !saleCount ? null : listingsError ? "—" : saleCount, "text-ink"],
+                ["With price", listingsLoading && !saleCount ? null : listingsError ? "—" : priced.length, "text-primary-ink"],
                 !noMapped && ["Other land", loading ? null : error ? "—" : shown.length, "text-accent-ink"],
               ].filter(Boolean).map(([label, value, tone]) => (
                 <div key={label} className="rounded-xl border border-line bg-surface px-4 py-3">
@@ -336,9 +404,10 @@ function ListingsPanel({ data, loading, error, onRetry, placeName, channel, setC
   const channels = (data?.channels || []).filter((c) => c.count > 0);
   const rows = channel === "all" ? all : all.filter((l) => l.channel === channel);
 
-  if (loading) return <Loading text={`Checking LoopNet, Crexi, LandWatch, LandSearch and Zillow for land in ${placeName}…`} />;
+  const waiting = data?.pending?.length ? data.pending : CHANNELS.map((c) => c.name);
+  const waitingText = `Checking ${waiting.join(", ").replace(/, ([^,]*)$/, " and $1")} for land in ${placeName}…`;
   if (error) return <ErrorBox title="Listing search failed" message={error} onRetry={onRetry} />;
-  if (!data) return null;
+  if (!data || (loading && !all.length)) return loading ? <Loading text={`${waitingText} This can take a couple of minutes.`} /> : null;
 
   return (
     <section>
@@ -362,6 +431,12 @@ function ListingsPanel({ data, loading, error, onRetry, placeName, channel, setC
             </button>
           ))}
         </div>
+      )}
+
+      {loading && (
+        <p className="mt-2 flex items-center gap-2 text-xs text-ink-faint">
+          <Spinner className="h-3.5 w-3.5" /> Still {waitingText.charAt(0).toLowerCase() + waitingText.slice(1)}
+        </p>
       )}
 
       {all.length === 0 ? (
