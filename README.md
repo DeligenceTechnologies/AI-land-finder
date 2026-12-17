@@ -101,15 +101,12 @@ The application also displays API token usage and estimated model-processing cos
 
 ### Business purpose
 
-```text
 a new MacDonalds
-```
 
 ### Preferences
 
-```text
+
 size 2 acres plus, corner lot, no MacDonalds within 2 KM, traffic is good
-```
 
 After selecting **Find Lands**, the application researches potential land opportunities and evaluates how well the available information supports these requirements.
 
@@ -198,7 +195,6 @@ The displayed estimate may exclude web-search tool charges, third-party search c
 
 ### Application architecture
 
-```text
                   USER
                     |
                     v
@@ -239,7 +235,7 @@ The displayed estimate may exclude web-search tool charges, third-party search c
          | Explanations         |
          | Token Usage          |
          +----------------------+
-```
+
 
 The exact retrieval and ranking sequence depends on the implementation configured in the API route.
 
@@ -249,7 +245,7 @@ The exact retrieval and ranking sequence depends on the implementation configure
 
 A typical project structure is:
 
-```text
+
 land-finder/
 |
 |-- pages/
@@ -265,7 +261,6 @@ land-finder/
 |-- .env
 |-- .env.local
 |-- README.md
-```
 
 ### Important files
 
@@ -307,9 +302,8 @@ For Next.js 16, Node.js 20.9 or later is required.
 
 Open a terminal in the project directory.
 
-```bash
+
 npm install
-```
 
 ### Step 2 — Configure environment variables
 
@@ -317,28 +311,23 @@ Create or update `.env.local` in the project root.
 
 Example configuration for the OpenAI web-search implementation:
 
-```env
 OPENAI_API_KEY=your_openai_api_key
 OPENAI_MODEL=your_supported_model
 OPENAI_INPUT_COST_PER_1M=your_model_input_rate
 OPENAI_OUTPUT_COST_PER_1M=your_model_output_rate
-```
+
 
 If using Tavily-based retrieval, also configure:
 
-```env
 TAVILY_API_KEY=your_tavily_api_key
-```
 
 For fuller land listings on the Lands page, add an Apify token. LandWatch, LoopNet and Crexi are then read with Apify scrapers instead of Tavily (LandSearch and Zillow still use Tavily):
 
-```env
 APIFY_API_TOKEN=your_apify_api_token
 # Optional: swap scrapers or change the per-scraper result cap (default 100)
 APIFY_LANDWATCH_ACTOR=scrapersdelight~landwatch-land-scraper
 APIFY_CRE_ACTOR=tristana~cre-loopnet-crexi-scraper
 APIFY_MAX_RESULTS=100
-```
 
 Use the pricing applicable to your selected model. These rates are used to estimate model token costs.
 
@@ -346,29 +335,23 @@ Use the pricing applicable to your selected model. These rates are used to estim
 
 ### Step 3 — Start the development server
 
-```bash
 npm run dev
-```
+
 
 Alternatively:
 
-```bash
 npx next dev
-```
+
 
 If you experience Turbopack compatibility issues, try:
 
-```bash
 npx next dev --webpack
-```
 
 ### Step 4 — Open the application
 
 Visit:
 
-```text
 http://localhost:3000
-```
 
 The AI Land Finder interface should now be available.
 
@@ -589,7 +572,6 @@ This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-
 
 First, run the development server:
 
-```bash
 npm run dev
 # or
 yarn dev
@@ -597,7 +579,6 @@ yarn dev
 pnpm dev
 # or
 bun dev
-```
 
 Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
 
