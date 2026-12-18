@@ -11,6 +11,37 @@ const CHECK_EVERY_MS = 5000;
 // Listings scored per AI request; batches run at the same time.
 const SCORE_BATCH = 10;
 const failure = (e) => (e instanceof TypeError ? "The connection dropped" : e.message || "Search failed");
+// A finished search is saved in the browser and reused for the same place and
+// land types (listings) or the same criteria (scores) for 30 minutes, because
+// the listing sites answer differently on every search.
+const REUSE_MS = 30 * 60 * 1000;
+const STORE_PREFIX = "landfinder:";
+const storeKey = (...parts) => STORE_PREFIX + parts.map((p) => String(p ?? "").trim().toLowerCase()).join("|");
+
+function readSaved(key) {
+  try {
+    const saved = JSON.parse(localStorage.getItem(key));
+    if (saved && Date.now() - saved.at < REUSE_MS) return saved;
+  } catch {
+    // Unreadable or unavailable storage: search as normal.
+  }
+  return null;
+}
+
+function save(key, value) {
+  try {
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const k = localStorage.key(i);
+      if (k?.startsWith(STORE_PREFIX) && k !== key && !readSaved(k)) localStorage.removeItem(k);
+    }
+    localStorage.setItem(key, JSON.stringify({ at: Date.now(), value }));
+  } catch {
+    // Storage full or blocked: the search still works, it just is not reused.
+  }
+}
+
+const scoresKey = (c) => storeKey("scores", c.place, c.purpose, c.preferences);
+
 // Rows can share a site, link and title (search-page rows that differ only in
 // price), so the id adds price and size, then a counter for exact repeats.
 function withIds(rows) {
@@ -137,10 +168,12 @@ export default function LandSearch() {
     // A new search: forget earlier scores, even for the same listings.
     scoreRun.current += 1;
     scoringIds.current = new Set();
-    setScores({});
+    const next = { purpose: purpose.trim(), preferences: preferences.trim(), place: location.name };
+    // Same criteria within 30 minutes: start from the scores given last time.
+    setScores(readSaved(scoresKey(next))?.value || {});
     setScoreError("");
     setTokens(0);
-    setCriteria({ purpose: purpose.trim(), preferences: preferences.trim(), place: location.name });
+    setCriteria(next);
     loadListings();
     // Other matching land (OpenStreetMap) is turned off for now.
     // loadMapped({ ...location, types });
@@ -185,6 +218,13 @@ export default function LandSearch() {
     }
   }, [criteria, listings, listingsLoading, scores]);
 
+  // Keep the scores given so far, so a repeat search shows the same ones.
+  useEffect(() => {
+    if (!criteria) return;
+    const good = Object.fromEntries(Object.entries(scores).filter(([, s]) => !s.failed));
+    if (Object.keys(good).length) save(scoresKey(criteria), good);
+  }, [criteria, scores]);
+
   // The map search alone, so it can be retried without redoing the listings.
   async function loadMapped(search) {
     setMappedSearch(search);
@@ -212,11 +252,10 @@ export default function LandSearch() {
   // once (5-10 s each) and rows show as each answers. Apify scrapers run beside
   // them (often 1-2 min); when one finishes with rows, they replace the search
   // rows for its sites, but the search does not wait for them.
-  async function loadListings(loc = location, landTypes = types) {
+  async function loadListings(loc = location, landTypes = types, { fresh = false } = {}) {
     const run = ++listingsRun.current;
     const live = () => run === listingsRun.current;
     setListingsSearch({ loc, landTypes });
-    setListingsLoading(true);
     setListingsError("");
     setListings(null);
     setChannel("all");
@@ -226,6 +265,14 @@ export default function LandSearch() {
       state: loc.stateCode || loc.state || "",
       types: landTypes,
     };
+    const savedKey = storeKey("listings", base.place, base.state, [...landTypes].sort().join(","));
+    const saved = !fresh && readSaved(savedKey);
+    if (saved) {
+      setListings({ ...saved.value, pending: [], scraping: [], savedAt: saved.at });
+      setListingsLoading(false);
+      return;
+    }
+    setListingsLoading(true);
     const post = async (body) => {
       const res = await fetch("/api/lands/listings", {
         method: "POST",
@@ -241,16 +288,17 @@ export default function LandSearch() {
     const pending = new Set(CHANNELS.map((c) => c.name));
     const scraping = new Set();
     let aiError = null;
-    const publish = () => {
-      if (!live()) return;
+    const snapshot = () => {
       const entries = [...results.values()];
-      setListings({
+      return {
         listings: mergeListings(entries),
         channels: entries.map((e) => ({ channel: e.channel, count: e.listings.length, error: e.error })),
         aiError,
-        pending: [...pending],
-        scraping: [...scraping],
-      });
+      };
+    };
+    const publish = () => {
+      if (!live()) return;
+      setListings({ ...snapshot(), pending: [...pending], scraping: [...scraping] });
     };
     const settle = (entry) => {
       pending.delete(entry.channel);
@@ -307,6 +355,9 @@ export default function LandSearch() {
     }
     await scrapers;
     failedAll();
+    // Save only a finished search with listings, so a repeat shows the full set.
+    const done = snapshot();
+    if (live() && done.listings.length) save(savedKey, done);
   }
 
   const busy = loading || listingsLoading;
@@ -549,7 +600,7 @@ export default function LandSearch() {
               criteria={criteria}
               loading={listingsLoading}
               error={listingsError}
-              onRetry={() => loadListings(listingsSearch.loc, listingsSearch.landTypes)}
+              onRetry={() => loadListings(listingsSearch.loc, listingsSearch.landTypes, { fresh: true })}
               placeName={searchedPlace}
               channel={channel}
               setChannel={setChannel}
@@ -594,6 +645,7 @@ const Faint = ({ children }) => <span className="text-ink-faint">{children}</spa
 const LOADING_STEPS = ["Searching land listing sites", "Reading listing details", "Evaluating sites against your criteria", "Ranking the shortlist"];
 
 function BestFitsPanel({ data, ranked, scoring, scoreError, tokens, criteria, loading, error, onRetry, placeName, channel, setChannel }) {
+  const savedMins = data?.savedAt ? Math.max(1, Math.round((Date.now() - data.savedAt) / 60000)) : null;
   const all = data?.listings || [];
   const channels = (data?.channels || []).filter((c) => c.count > 0);
   const rows = channel === "all" ? ranked : ranked.filter((l) => l.channel === channel);
@@ -633,6 +685,15 @@ function BestFitsPanel({ data, ranked, scoring, scoreError, tokens, criteria, lo
             </button>
           ))}
         </div>
+      )}
+
+      {savedMins && (
+        <p className="mt-2 text-xs text-ink-faint">
+          Same listings as your search {savedMins} min ago.{" "}
+          <button type="button" onClick={onRetry} className="font-semibold text-primary-ink hover:underline">
+            Search the sites again
+          </button>
+        </p>
       )}
 
       {loading ? (
