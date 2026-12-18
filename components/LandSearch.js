@@ -1,17 +1,78 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { LAND_TYPES, parcelLinks } from "@/lib/landSearch";
 import { EmptyState, Icon, Spinner } from "@/components/ui";
 import { CHANNELS, mergeListings } from "@/lib/listingMerge";
+import { ResultCard, SkeletonCard, clampScore } from "@/components/SiteCard";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // Apify runs are capped at 150 s on their side; stop waiting a little after.
 const SCRAPER_WAIT_MS = 180000;
 const CHECK_EVERY_MS = 5000;
+// Listings scored per AI request; batches run at the same time.
+const SCORE_BATCH = 10;
 const failure = (e) => (e instanceof TypeError ? "The connection dropped" : e.message || "Search failed");
+// Rows can share a site, link and title (search-page rows that differ only in
+// price), so the id adds price and size, then a counter for exact repeats.
+function withIds(rows) {
+  const seen = new Map();
+  return rows.map((l) => {
+    const base = [l.channel, l.url, l.title, l.price, l.size].join("|");
+    const n = (seen.get(base) || 0) + 1;
+    seen.set(base, n);
+    return { ...l, id: n > 1 ? `${base}#${n}` : base };
+  });
+}
 
-// Search by city: land for sale from listing sites, plus land of the chosen
-// types mapped in OpenStreetMap (which may not be for sale).
-export default function CitySearch({ tabs, hidden }) {
+// Example searches that match well: specific uses with numeric, checkable
+// criteria (size range, zoning, road type).
+const EXAMPLES = [
+  {
+    label: "Drive-thru restaurant",
+    purpose: "a drive-thru fast food restaurant",
+    preferences: "1 to 3 acres, commercial zoning, frontage on a busy main road or highway, corner or easy turn-in access",
+    types: ["vacant", "commercial"],
+  },
+  {
+    label: "Gas station",
+    purpose: "a gas station with a convenience store",
+    preferences: "1 to 3 acres, commercial zoning, corner lot at a major intersection or near an interstate exit, high traffic",
+    types: ["vacant", "commercial"],
+  },
+  {
+    label: "Warehouse",
+    purpose: "a warehouse and distribution center",
+    preferences: "5+ acres, industrial zoning, flat land, close to interstate access for trucks",
+    types: ["vacant", "industrial"],
+  },
+  {
+    label: "Self-storage",
+    purpose: "a self-storage facility",
+    preferences: "2 to 6 acres, commercial or industrial zoning, visible from a main road, near residential neighborhoods",
+    types: ["vacant", "commercial", "industrial"],
+  },
+  {
+    label: "Retail strip",
+    purpose: "a small retail strip center",
+    preferences: "2 to 5 acres, commercial zoning, frontage on a main road with high traffic, near homes",
+    types: ["vacant", "commercial"],
+  },
+];
+
+const INPUT_CLASS =
+  "w-full rounded-lg border border-line bg-surface px-3.5 py-2.5 text-[15px] text-ink placeholder:text-ink-faint outline-none transition focus:border-primary focus:ring-4 focus:ring-primary/20";
+
+// One search: land for sale in a place (from listing sites), each listing
+// scored by AI against the intended use and site criteria, plus land of the
+// chosen types mapped in OpenStreetMap (which may not be for sale).
+export default function LandSearch() {
+  const [purpose, setPurpose] = useState("");
+  const [preferences, setPreferences] = useState("");
+  const [criteria, setCriteria] = useState(null);
+  const [scores, setScores] = useState({});
+  const [scoreError, setScoreError] = useState("");
+  const [tokens, setTokens] = useState(0);
+  const scoreRun = useRef(0);
+  const scoringIds = useRef(new Set());
   const [query, setQuery] = useState("");
   const [suggestions, setSuggestions] = useState([]);
   const [searching, setSearching] = useState(false);
@@ -69,12 +130,60 @@ export default function CitySearch({ tabs, hidden }) {
 
   async function findLands(e) {
     e?.preventDefault();
-    if (!location) return;
-    setSearchedPlace(location.name.split(",")[0]);
+    if (!canSearch) return;
+    const place = location.name.split(",")[0];
+    setSearchedPlace(place);
     setView("sale");
+    // A new search: forget earlier scores, even for the same listings.
+    scoreRun.current += 1;
+    scoringIds.current = new Set();
+    setScores({});
+    setScoreError("");
+    setTokens(0);
+    setCriteria({ purpose: purpose.trim(), preferences: preferences.trim(), place: location.name });
     loadListings();
-    loadMapped({ ...location, types });
+    // Other matching land (OpenStreetMap) is turned off for now.
+    // loadMapped({ ...location, types });
   }
+
+  // Scores every listing not yet scored, once the site searches are done (and
+  // again for rows a scraper adds later).
+  useEffect(() => {
+    if (!criteria || listingsLoading || !listings?.listings?.length) return;
+    const run = scoreRun.current;
+    const todo = withIds(listings.listings).filter((l) => !(l.id in scores) && !scoringIds.current.has(l.id));
+    if (!todo.length) return;
+    todo.forEach((l) => scoringIds.current.add(l.id));
+
+    for (let i = 0; i < todo.length; i += SCORE_BATCH) {
+      const batch = todo.slice(i, i + SCORE_BATCH);
+      fetch("/api/lands/rank", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        // Short ids: the model copies "1".."10" back reliably, long URLs not.
+        body: JSON.stringify({ ...criteria, listings: batch.map((l, n) => ({ ...l, id: String(n + 1) })) }),
+      })
+        .then(async (res) => {
+          const data = await res.json().catch(() => ({ error: `The server returned an error (${res.status})` }));
+          if (!res.ok || data.error) throw new Error(data.error || "AI scoring failed");
+          return data;
+        })
+        .then((data) => {
+          if (run !== scoreRun.current) return;
+          const got = Object.fromEntries(data.scores.map((s) => [s.id, s]));
+          setScores((cur) => ({ ...cur, ...Object.fromEntries(batch.map((l, n) => {
+            const g = got[String(n + 1)];
+            return [l.id, g ? { score: g.score, whyItMayFit: g.whyItMayFit, pros: g.pros, concerns: g.concerns, checks: g.checks } : { failed: true }];
+          })) }));
+          setTokens((t) => t + (data.tokenUsage?.totalTokens || 0));
+        })
+        .catch((err) => {
+          if (run !== scoreRun.current) return;
+          setScoreError(failure(err));
+          setScores((cur) => ({ ...cur, ...Object.fromEntries(batch.map((l) => [l.id, { failed: true }])) }));
+        });
+    }
+  }, [criteria, listings, listingsLoading, scores]);
 
   // The map search alone, so it can be retried without redoing the listings.
   async function loadMapped(search) {
@@ -99,9 +208,10 @@ export default function CitySearch({ tabs, hidden }) {
   }
 
   // Vercel stops a request after about a minute and the whole search takes
-  // longer, so it runs as short requests: one per listing site, plus Apify
-  // scraper runs that are started and then checked every few seconds. Rows show
-  // as each site answers.
+  // longer, so it runs as short requests. Every listing site is searched at
+  // once (5-10 s each) and rows show as each answers. Apify scrapers run beside
+  // them (often 1-2 min); when one finishes with rows, they replace the search
+  // rows for its sites, but the search does not wait for them.
   async function loadListings(loc = location, landTypes = types) {
     const run = ++listingsRun.current;
     const live = () => run === listingsRun.current;
@@ -129,11 +239,9 @@ export default function CitySearch({ tabs, hidden }) {
 
     const results = new Map();
     const pending = new Set(CHANNELS.map((c) => c.name));
+    const scraping = new Set();
     let aiError = null;
-    const settle = (entry) => {
-      results.set(entry.channel, entry);
-      pending.delete(entry.channel);
-      if (entry.aiError) aiError = entry.aiError;
+    const publish = () => {
       if (!live()) return;
       const entries = [...results.values()];
       setListings({
@@ -141,48 +249,64 @@ export default function CitySearch({ tabs, hidden }) {
         channels: entries.map((e) => ({ channel: e.channel, count: e.listings.length, error: e.error })),
         aiError,
         pending: [...pending],
+        scraping: [...scraping],
       });
+    };
+    const settle = (entry) => {
+      pending.delete(entry.channel);
+      if (entry.aiError) aiError = entry.aiError;
+      // Scraped rows are more complete; keep them over search rows.
+      if (!results.get(entry.channel)?.scraped || entry.scraped) results.set(entry.channel, entry);
+      publish();
     };
     const searchSite = (channel) =>
       post({ action: "site", channel })
         .catch((e) => ({ channel, listings: [], error: failure(e) }))
         .then(settle);
 
-    // Waits for one scraper run; a channel it fails on falls back to Tavily.
+    // Waits for one scraper run and swaps in its rows for each site it found any on.
     const watch = async (scraperRun) => {
+      scraperRun.channels.forEach((c) => scraping.add(c));
+      publish();
       const giveUp = Date.now() + SCRAPER_WAIT_MS;
       let misses = 0;
-      while (Date.now() < giveUp && misses < 3) {
-        await sleep(CHECK_EVERY_MS);
-        if (!live()) return;
-        try {
-          const r = await post({ action: "check", run: scraperRun });
-          if (!r.done) continue;
-          await Promise.all(r.entries.map((e) => (e.error || !e.listings.length ? searchSite(e.channel) : settle(e))));
-          return;
-        } catch {
-          misses += 1;
+      try {
+        while (Date.now() < giveUp && misses < 3) {
+          await sleep(CHECK_EVERY_MS);
+          if (!live()) return;
+          try {
+            const r = await post({ action: "check", run: scraperRun });
+            if (!r.done) continue;
+            r.entries.filter((e) => !e.error && e.listings.length).forEach((e) => settle({ ...e, scraped: true }));
+            return;
+          } catch {
+            misses += 1;
+          }
         }
+      } finally {
+        scraperRun.channels.forEach((c) => scraping.delete(c));
+        publish();
       }
-      await Promise.all(scraperRun.channels.map(searchSite));
     };
 
-    try {
-      const start = await post({ action: "start" }).catch(() => ({ runs: [] }));
-      const scraped = new Set(start.runs.flatMap((r) => r.channels));
-      await Promise.all([
-        ...CHANNELS.filter((c) => !scraped.has(c.name)).map((c) => searchSite(c.name)),
-        ...start.runs.map(watch),
-      ]);
-      if (!live()) return;
+    const failedAll = () => {
       const entries = [...results.values()];
-      if (entries.every((e) => e.error)) {
-        setListings(null);
-        setListingsError(`No listing site answered: ${[...new Set(entries.map((e) => e.error))].join("; ")}`);
-      }
+      if (!live() || scraping.size || !entries.length || !entries.every((e) => e.error)) return;
+      setListings(null);
+      setListingsError(`No listing site answered: ${[...new Set(entries.map((e) => e.error))].join("; ")}`);
+    };
+
+    const scrapers = post({ action: "start" })
+      .then((start) => Promise.all(start.runs.map(watch)))
+      .catch(() => {});
+    try {
+      await Promise.all(CHANNELS.map((c) => searchSite(c.name)));
+      failedAll();
     } finally {
       if (live()) setListingsLoading(false);
     }
+    await scrapers;
+    failedAll();
   }
 
   const busy = loading || listingsLoading;
@@ -194,20 +318,79 @@ export default function CitySearch({ tabs, hidden }) {
   const noMapped = !loading && !error && lands?.length === 0;
   const activeView = noMapped ? "sale" : view;
   const saleCount = listings?.listings?.length || 0;
-  const priced = (listings?.listings || []).filter((l) => l.priceValue);
+  const canSearch = Boolean(location && types.length && purpose.trim() && preferences.trim() && !busy);
+
+  // Listings with their AI score, best first; unscored ones last.
+  const ranked = useMemo(
+    () =>
+      withIds(listings?.listings || [])
+        .map((l) => ({ ...l, ...scores[l.id] }))
+        .sort((a, b) => (b.score == null ? -1 : clampScore(b.score)) - (a.score == null ? -1 : clampScore(a.score))),
+    [listings, scores]
+  );
+  const scoredRows = ranked.filter((r) => r.score != null);
+  const topScore = scoredRows.length ? clampScore(scoredRows[0].score) : null;
+  const scoring = Boolean(criteria) && ranked.some((r) => !(r.id in scores));
 
   return (
-    <div className={`flex flex-1 flex-col lg:flex-row ${hidden ? "hidden" : ""}`}>
+    <div className="flex flex-1 flex-col lg:flex-row">
       {/* Search panel */}
       <aside className="border-b border-line [background:var(--sidebar)] lg:sticky lg:top-14 lg:h-[calc(100vh-3.5rem)] lg:w-[380px] lg:shrink-0 lg:overflow-y-auto lg:border-b-0 lg:border-r">
         <form onSubmit={findLands} className="flex h-full flex-col p-5 sm:p-6">
-          {tabs}
-          <div className="mt-5">
-            <h1 className="text-base font-semibold text-ink">Land by city</h1>
-            <p className="mt-1 text-sm text-ink-faint">Pick a city, county or area to see land for sale there, with price, size and zoning.</p>
-          </div>
+          {/* <div>
+            <h1 className="text-base font-semibold text-ink">New site search</h1>
+            <p className="mt-1 text-sm text-ink-faint">
+              Describe the project, then pick where to look. Fields marked <span className="text-rose-500">*</span> are required.
+            </p>
+          </div> */}
 
-          <label className="mt-6 block text-sm font-semibold text-ink" htmlFor="city-location">
+          {/* <div className="mt-5">
+            <span className="block text-xs font-semibold uppercase tracking-wider text-ink-faint">Try an example</span>
+            <div className="mt-1.5 flex flex-wrap gap-1.5">
+              {EXAMPLES.map((ex) => (
+                <button
+                  key={ex.label}
+                  type="button"
+                  onClick={() => {
+                    setPurpose(ex.purpose);
+                    setPreferences(ex.preferences);
+                    setTypes(ex.types);
+                  }}
+                  aria-pressed={purpose === ex.purpose && preferences === ex.preferences}
+                  className={`rounded-full border px-2.5 py-1 text-xs font-medium transition ${
+                    purpose === ex.purpose && preferences === ex.preferences
+                      ? "border-primary bg-primary-soft text-primary-ink"
+                      : "border-line bg-surface text-ink-soft hover:border-primary"
+                  }`}
+                >
+                  {ex.label}
+                </button>
+              ))}
+            </div>
+          </div> */}
+
+          <label className="mt-5 block">
+            <span className="mb-1.5 block text-sm font-semibold text-ink">
+              Intended use <span className="text-rose-500">*</span>
+            </span>
+            <input type="text" value={purpose} onChange={(e) => setPurpose(e.target.value)} placeholder="e.g. a drive-thru coffee shop" className={INPUT_CLASS} />
+          </label>
+
+          <label className="mt-4 block">
+            <span className="mb-1.5 block text-sm font-semibold text-ink">
+              Site criteria <span className="text-rose-500">*</span>
+            </span>
+            <textarea
+              rows={4}
+              value={preferences}
+              onChange={(e) => setPreferences(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && (e.metaKey || e.ctrlKey) && findLands(e)}
+              placeholder="e.g. 1 to 3 acres, commercial zoning, frontage on a busy main road"
+              className={`${INPUT_CLASS} resize-y leading-relaxed`}
+            />
+          </label>
+
+          <label className="mt-4 block text-sm font-semibold text-ink" htmlFor="city-location">
             Location <span className="text-rose-500">*</span>
           </label>
           <div className="relative mt-1.5">
@@ -220,7 +403,7 @@ export default function CitySearch({ tabs, hidden }) {
               }}
               autoComplete="off"
               placeholder="e.g. Nashville, TN or Maricopa County"
-              className="w-full rounded-lg border border-line bg-surface px-3.5 py-2.5 text-[15px] text-ink placeholder:text-ink-faint outline-none transition focus:border-primary focus:ring-4 focus:ring-primary/20"
+              className={INPUT_CLASS}
             />
             {searching && <Spinner className="absolute right-3 top-3.5 h-4 w-4 text-ink-faint" />}
             {suggestions.length > 0 && (
@@ -242,7 +425,9 @@ export default function CitySearch({ tabs, hidden }) {
           )}
 
           <div className="mt-5">
-            <span className="block text-sm font-semibold text-ink">Land types</span>
+            <span className="block text-sm font-semibold text-ink">
+              Land types <span className="text-rose-500">*</span>
+            </span>
             <div className="mt-2 flex flex-wrap gap-1.5">
               {Object.entries(LAND_TYPES).map(([key, t]) => (
                 <button
@@ -263,7 +448,7 @@ export default function CitySearch({ tabs, hidden }) {
           <div className="mt-6 lg:mt-auto lg:pt-6">
             <button
               type="submit"
-              disabled={!location || !types.length || busy}
+              disabled={!canSearch}
               className="inline-flex w-full items-center justify-center gap-2 rounded-lg [background:var(--cta)] px-5 py-3 text-[15px] font-semibold text-on-primary shadow-md shadow-primary/25 transition hover:brightness-110 focus:outline-none focus:ring-4 focus:ring-primary/25 disabled:cursor-not-allowed disabled:[background:var(--line)] disabled:text-ink-faint disabled:shadow-none"
             >
               {busy ? (
@@ -272,11 +457,11 @@ export default function CitySearch({ tabs, hidden }) {
                 </>
               ) : (
                 <>
-                  <Icon name="search" /> Find land
+                  <Icon name="search" /> Find sites
                 </>
               )}
             </button>
-            <p className="mt-2 text-center text-xs text-ink-faint">Checks listing sites and maps; can take a couple of minutes.</p>
+            <p className="mt-2 text-center text-xs text-ink-faint">Checks listing sites, then scores each one; can take a couple of minutes.</p>
           </div>
         </form>
       </aside>
@@ -284,17 +469,17 @@ export default function CitySearch({ tabs, hidden }) {
       {/* Results */}
       <main className="min-w-0 flex-1 p-4 sm:p-6 lg:p-8">
         {!started && (
-          <EmptyState title="No search yet" body="Choose a location and land types, then select Find land. Listings for sale and other matching land will appear here." />
+          <EmptyState title="No search yet" body="Describe the intended use and site criteria, pick a location and land types, then select Find sites. Ranked sites for sale will appear here." />
         )}
 
         {started && (
           <div aria-live="polite">
-            <div className={`mb-5 grid gap-3 ${noMapped ? "grid-cols-2" : "grid-cols-3"}`}>
+            <div className="mb-5 grid grid-cols-3 gap-3">
               {[
-                ["For sale", listingsLoading && !saleCount ? null : listingsError ? "—" : saleCount, "text-ink"],
-                ["With price", listingsLoading && !saleCount ? null : listingsError ? "—" : priced.length, "text-primary-ink"],
-                !noMapped && ["Other land", loading ? null : error ? "—" : shown.length, "text-accent-ink"],
-              ].filter(Boolean).map(([label, value, tone]) => (
+                ["Sites found", listingsLoading && !saleCount ? null : listingsError ? "—" : saleCount, "text-ink"],
+                ["Best score", topScore ?? (scoring || (listingsLoading && !saleCount) ? null : "—"), "text-primary-ink"],
+                ["Strong fits", scoring && !scoredRows.length ? null : listingsError ? "—" : scoredRows.filter((r) => clampScore(r.score) >= 75).length, "text-emerald-600"],
+              ].map(([label, value, tone]) => (
                 <div key={label} className="rounded-xl border border-line bg-surface px-4 py-3">
                   <div className="truncate text-xs font-medium text-ink-faint">{label}</div>
                   <div className={`mt-0.5 text-2xl font-bold tabular-nums ${tone}`}>
@@ -304,9 +489,11 @@ export default function CitySearch({ tabs, hidden }) {
               ))}
             </div>
 
+            {/* The "Best fits" / "Other matching land" tabs and the other-land list are
+                turned off for now; only the ranked sites for sale are shown.
             <div role="tablist" aria-label="Result type" className="mb-4 flex gap-1 border-b border-line">
               {[
-                { id: "sale", label: "For sale", icon: "list", count: saleCount, pending: listingsLoading, failed: Boolean(listingsError) },
+                { id: "sale", label: "Best fits", icon: "list", count: saleCount, pending: listingsLoading || scoring, failed: Boolean(listingsError) },
                 !noMapped && { id: "mapped", label: "Other matching land", short: "Other land", icon: "map", count: shown.length, pending: loading, failed: Boolean(error) },
               ].filter(Boolean).map((t) => (
                 <button
@@ -339,17 +526,6 @@ export default function CitySearch({ tabs, hidden }) {
               ))}
             </div>
 
-            {activeView === "sale" && (
-              <ListingsPanel
-                data={listings}
-                loading={listingsLoading}
-                error={listingsError}
-                onRetry={() => loadListings(listingsSearch.loc, listingsSearch.landTypes)}
-                placeName={searchedPlace}
-                channel={channel}
-                setChannel={setChannel}
-              />
-            )}
             {activeView === "mapped" && (
               <MappedPanel
                 lands={lands}
@@ -362,6 +538,22 @@ export default function CitySearch({ tabs, hidden }) {
                 setMinAcres={setMinAcres}
               />
             )}
+            */}
+
+            <BestFitsPanel
+              data={listings}
+              ranked={ranked}
+              scoring={scoring}
+              scoreError={scoreError}
+              tokens={tokens}
+              criteria={criteria}
+              loading={listingsLoading}
+              error={listingsError}
+              onRetry={() => loadListings(listingsSearch.loc, listingsSearch.landTypes)}
+              placeName={searchedPlace}
+              channel={channel}
+              setChannel={setChannel}
+            />
           </div>
         )}
       </main>
@@ -399,20 +591,30 @@ function ErrorBox({ title, message, onRetry }) {
 
 const Faint = ({ children }) => <span className="text-ink-faint">{children}</span>;
 
-function ListingsPanel({ data, loading, error, onRetry, placeName, channel, setChannel }) {
+const LOADING_STEPS = ["Searching land listing sites", "Reading listing details", "Evaluating sites against your criteria", "Ranking the shortlist"];
+
+function BestFitsPanel({ data, ranked, scoring, scoreError, tokens, criteria, loading, error, onRetry, placeName, channel, setChannel }) {
   const all = data?.listings || [];
   const channels = (data?.channels || []).filter((c) => c.count > 0);
-  const rows = channel === "all" ? all : all.filter((l) => l.channel === channel);
+  const rows = channel === "all" ? ranked : ranked.filter((l) => l.channel === channel);
+  const anyScored = ranked.some((r) => r.score != null);
 
   const waiting = data?.pending?.length ? data.pending : CHANNELS.map((c) => c.name);
   const waitingText = `Checking ${waiting.join(", ").replace(/, ([^,]*)$/, " and $1")} for land in ${placeName}…`;
   if (error) return <ErrorBox title="Listing search failed" message={error} onRetry={onRetry} />;
-  if (!data || (loading && !all.length)) return loading ? <Loading text={`${waitingText} This can take a couple of minutes.`} /> : null;
+  if (!data && !loading) return null;
+
+  // Until the first scores arrive, show progress and placeholder cards.
+  if (all.length === 0 && loading) return <Progress step={0} text={`${waitingText} This can take a couple of minutes.`} />;
+  if (all.length > 0 && !anyScored && (loading || scoring)) {
+    return <Progress step={loading ? 1 : 2} text={loading ? waitingText : `Evaluating ${all.length} sites against your criteria…`} />;
+  }
 
   return (
     <section>
       <p className="text-sm text-ink-soft">
-        Land on the market in <span className="font-semibold text-ink">{placeName}</span>, with price, size and zoning as shown on each site.
+        Land for sale in <span className="font-semibold text-ink">{placeName}</span>, ranked for{" "}
+        <span className="font-semibold text-ink">{criteria?.purpose || "your project"}</span>. Select a site name to open its listing.
       </p>
 
       {channels.length > 1 && (
@@ -433,71 +635,80 @@ function ListingsPanel({ data, loading, error, onRetry, placeName, channel, setC
         </div>
       )}
 
-      {loading && (
+      {loading ? (
         <p className="mt-2 flex items-center gap-2 text-xs text-ink-faint">
           <Spinner className="h-3.5 w-3.5" /> Still {waitingText.charAt(0).toLowerCase() + waitingText.slice(1)}
         </p>
+      ) : scoring ? (
+        <p className="mt-2 flex items-center gap-2 text-xs text-ink-faint">
+          <Spinner className="h-3.5 w-3.5" /> Scoring new sites against your criteria; the order will update.
+        </p>
+      ) : data?.scraping?.length > 0 && (
+        <p className="mt-2 flex items-center gap-2 text-xs text-ink-faint">
+          <Spinner className="h-3.5 w-3.5" /> Looking for more on {data.scraping.join(" and ")}; this list will update.
+        </p>
+      )}
+
+      {scoreError && (
+        <div className="mt-3">
+          <ErrorBox title="Some sites could not be scored" message={scoreError} />
+        </div>
       )}
 
       {all.length === 0 ? (
         <div className="mt-4">
-          <EmptyState title="No listings found" body="None of the listing sites returned land here. Try the city name or a nearby larger city." />
+          <EmptyState title="No sites found" body="None of the listing sites returned land here. Try the city name or a nearby larger city." />
         </div>
       ) : (
-        <div className="mt-4 overflow-hidden rounded-xl border border-line bg-surface">
-          {/* Table when there is room; cards on phones and beside the sidebar on smaller laptops */}
-          <table className="hidden w-full text-sm sm:table lg:hidden xl:table">
-            <thead className="bg-muted text-left text-xs text-ink-soft">
-              <tr>
-                <th className="px-4 py-2.5 font-semibold">Property</th>
-                <th className="w-px whitespace-nowrap px-4 py-2.5 text-right font-semibold">Price</th>
-                <th className="w-px whitespace-nowrap px-4 py-2.5 font-semibold">Size</th>
-                <th className="w-[20%] px-4 py-2.5 font-semibold">Zoning</th>
-                <th className="w-px whitespace-nowrap px-4 py-2.5 font-semibold">Source</th>
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map((l) => (
-                <tr key={`${l.channel}-${l.url}-${l.title}`} className="border-t border-line align-top hover:bg-primary-soft/50">
-                  <td className="px-4 py-3 font-medium text-ink">{l.title}</td>
-                  <td className="whitespace-nowrap px-4 py-3 text-right font-semibold tabular-nums">{l.price || <Faint>Not listed</Faint>}</td>
-                  <td className="whitespace-nowrap px-4 py-3">{l.size || <Faint>–</Faint>}</td>
-                  <td className="px-4 py-3">{l.zoning || <Faint>Not stated</Faint>}</td>
-                  <td className="whitespace-nowrap px-4 py-3">
-                    <a href={l.url} target="_blank" rel="noreferrer" className="font-medium text-primary-ink hover:underline">
-                      {l.channel} ↗
-                    </a>
-                    {!l.exactLink && <div className="text-xs text-ink-faint">search page</div>}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-          <ul className="divide-y divide-line sm:hidden lg:block xl:hidden">
-            {rows.map((l) => (
-              <li key={`${l.channel}-${l.url}-${l.title}`} className="p-4">
-                <div className="flex items-start justify-between gap-3">
-                  <div className="font-medium text-ink">{l.title}</div>
-                  <div className="whitespace-nowrap font-semibold tabular-nums">{l.price || <Faint>No price</Faint>}</div>
-                </div>
-                <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-ink-soft">
-                  {l.size && <span>{l.size}</span>}
-                  <span>Zoning: {l.zoning || "not stated"}</span>
-                  <a href={l.url} target="_blank" rel="noreferrer" className="font-medium text-primary-ink">
-                    {l.channel} ↗
-                  </a>
-                </div>
-              </li>
-            ))}
-          </ul>
+        <div className="mt-4 grid gap-3">
+          {rows.map((item, i) => {
+            const scored = item.score != null;
+            return (
+              <ResultCard
+                key={item.id}
+                item={item}
+                index={i}
+                rank={scored ? ranked.indexOf(item) + 1 : null}
+                top={scored && ranked[0] === item}
+                place={placeName}
+                status={item.failed ? "failed" : "scoring"}
+              />
+            );
+          })}
         </div>
       )}
 
-      <p className="mt-3 text-xs text-ink-faint">
-        Values come from each listing site and can be out of date; confirm price and zoning on the source before acting.
-        {data.aiError && " AI extraction is unavailable right now, so only single-listing pages are shown."}
-      </p>
+      <div className="mt-6 flex flex-col gap-2 text-xs text-ink-faint sm:flex-row sm:items-center sm:justify-between">
+        <span>
+          Preliminary AI screen from each listing site&apos;s price, size and zoning, which can be out of date. Confirm with the listing broker before acting.
+          {data?.aiError && " AI extraction is unavailable right now, so only single-listing pages are shown."}
+        </span>
+        {tokens > 0 && <span className="whitespace-nowrap tabular-nums">{tokens.toLocaleString()} tokens</span>}
+      </div>
     </section>
+  );
+}
+
+function Progress({ step, text }) {
+  return (
+    <div>
+      <div className="mb-5 rounded-xl border border-primary-muted bg-primary-soft p-4">
+        <div className="flex items-center gap-2.5 text-sm font-semibold text-primary-ink">
+          <Spinner className="h-4 w-4 text-primary" />
+          {text}
+        </div>
+        <div className="mt-3 grid grid-cols-4 gap-1.5">
+          {LOADING_STEPS.map((s, i) => (
+            <div key={s} title={s} className={`h-1.5 rounded-full transition-colors duration-500 ${i <= step ? "bg-primary" : "bg-primary-muted"}`} />
+          ))}
+        </div>
+      </div>
+      <div className="grid gap-3">
+        <SkeletonCard />
+        <SkeletonCard />
+        <SkeletonCard />
+      </div>
+    </div>
   );
 }
 

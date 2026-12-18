@@ -201,26 +201,26 @@ The displayed estimate may exclude web-search tool charges, third-party search c
          +----------------------+
          |   AI Land Finder     |
          |                      |
-         | Purpose              |
-         | Preferences          |
+         | Purpose, Preferences |
+         | Location, Land types |
          +----------------------+
                     |
                     v
          +----------------------+
-         | Next.js API Route    |
-         | /api/listings        |
+         | Next.js API Routes   |
+         | /api/lands/listings  |
          +----------------------+
                     |
                     v
          +----------------------+
-         | Web Search /         |
-         | Property Discovery   |
+         | Listing sites        |
+         | (LoopNet, Crexi, ...)|
          +----------------------+
                     |
                     v
          +----------------------+
          | OpenAI Analysis      |
-         |                      |
+         | /api/lands/rank      |
          | Evaluate Candidates  |
          | Rank Suitability     |
          | Generate Reasons     |
@@ -228,7 +228,7 @@ The displayed estimate may exclude web-search tool charges, third-party search c
                     |
                     v
          +----------------------+
-         | Results Table        |
+         | Ranked site cards    |
          |                      |
          | Property Rankings    |
          | Fit Scores           |
@@ -251,8 +251,15 @@ land-finder/
 |-- pages/
 |   |-- index.js
 |   |
-|   |-- api/
-|       |-- listings.js
+|   |-- api/lands/
+|       |-- locations.js   (place suggestions)
+|       |-- listings.js    (land for sale from listing sites)
+|       |-- rank.js        (AI score of each listing)
+|       |-- search.js      (other land mapped in OpenStreetMap)
+|
+|-- components/
+|   |-- LandSearch.js      (the search form and results)
+|   |-- SiteCard.js        (one ranked site)
 |
 |-- public/
 |
@@ -266,11 +273,11 @@ land-finder/
 
 **`pages/index.js`**
 
-Provides the user interface for entering the business purpose and preferences, initiating searches, and displaying results.
+The page. `components/LandSearch.js` holds the form (intended use, site criteria, location, land types) and the ranked results.
 
-**`pages/api/listings.js`**
+**`pages/api/lands/listings.js`** and **`pages/api/lands/rank.js`**
 
-Handles incoming search requests, coordinates property research and OpenAI analysis, and returns the results to the frontend.
+Find land for sale in the chosen place on the listing sites, then score each listing against the intended use and site criteria with OpenAI.
 
 **`.env.local`**
 
