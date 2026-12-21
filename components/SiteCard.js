@@ -9,6 +9,7 @@ export function fitLevel(score) {
   if (score >= 75) {
     return {
       label: "Strong fit",
+      heading: "Top recommendation",
       stripe: "bg-emerald-500",
       bar: "bg-emerald-500",
       chip: "bg-emerald-50 text-emerald-700 ring-emerald-600/20",
@@ -17,7 +18,8 @@ export function fitLevel(score) {
   }
   if (score >= 50) {
     return {
-      label: "Moderate fit",
+      label: "Possible fit",
+      heading: "Best match",
       stripe: "bg-amber-400",
       bar: "bg-amber-400",
       chip: "bg-amber-50 text-amber-800 ring-amber-600/20",
@@ -25,7 +27,8 @@ export function fitLevel(score) {
     };
   }
   return {
-    label: "Limited fit",
+    label: "Poor fit",
+    heading: "Closest match · not a fit",
     stripe: "bg-rose-500",
     bar: "bg-rose-500",
     chip: "bg-rose-50 text-rose-700 ring-rose-600/20",
@@ -89,13 +92,22 @@ function FitDetails({ item }) {
         <div className="mb-2 flex flex-wrap gap-1">
           {Object.entries(CHECK_LABELS).map(([k, label]) => {
             const tone = CHECK_TONES[item.checks[k]] || CHECK_TONES.unclear;
+            const note = item.notes?.[k];
             return (
-              <span key={k} title={`${label}: ${item.checks[k] || "unclear"}`} className={`rounded-md px-1.5 py-0.5 text-[11px] font-semibold ring-1 ring-inset ${tone.cls}`}>
-                {tone.mark} {label}
+              <span key={k} title={`${label}: ${item.checks[k] || "unclear"}`} className={`rounded-md px-1.5 py-0.5 text-[11px] ring-1 ring-inset ${tone.cls}`}>
+                <span className="font-semibold">
+                  {tone.mark} {label}
+                </span>
+                {note && <span className="font-normal opacity-90"> · {note}</span>}
               </span>
             );
           })}
         </div>
+      )}
+      {item.capped && (
+        <p className="mb-2 flex items-center gap-1.5 text-xs font-medium text-ink-faint">
+          <Icon name="alert" className="h-3.5 w-3.5" /> {item.capped}
+        </p>
       )}
       {item.whyItMayFit && <p className="text-sm leading-relaxed text-ink-soft">{item.whyItMayFit}</p>}
       {more && open && (
@@ -142,7 +154,7 @@ export function ResultCard({ item, index, rank, top, place, status }) {
   return (
     <article
       className={`relative overflow-hidden rounded-xl border bg-surface transition hover:shadow-md ${
-        top ? "border-primary-muted shadow-md ring-1 ring-primary-muted" : "border-line shadow-sm"
+        top && score >= 50 ? "border-primary-muted shadow-md ring-1 ring-primary-muted" : "border-line shadow-sm"
       }`}
     >
       <span className={`absolute inset-y-0 left-0 w-1 ${fit ? fit.stripe : "bg-line"}`} />
@@ -170,9 +182,13 @@ export function ResultCard({ item, index, rank, top, place, status }) {
         </div>
 
         <div className="min-w-0">
-          {top && (
-            <div className="mb-1 inline-flex items-center gap-1 rounded-full bg-primary px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wider text-on-primary">
-              <Icon name="spark" className="h-3.5 w-3.5" /> Top recommendation
+          {top && fit && (
+            <div
+              className={`mb-1 inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wider ${
+                score >= 50 ? "bg-primary text-on-primary" : "bg-muted text-ink-soft ring-1 ring-inset ring-line"
+              }`}
+            >
+              <Icon name="spark" className="h-3.5 w-3.5" /> {fit.heading}
             </div>
           )}
           <h3 className="text-[17px] font-semibold leading-snug break-words">
@@ -191,6 +207,17 @@ export function ResultCard({ item, index, rank, top, place, status }) {
               {item.channel}
               {!item.exactLink && " · search page"}
             </span>
+            {item.alsoOn?.map((o) => (
+              <a
+                key={o.channel}
+                href={o.url}
+                target="_blank"
+                rel="noreferrer"
+                className="rounded-md bg-muted px-1.5 py-0.5 font-medium text-ink-soft hover:text-primary-ink hover:underline"
+              >
+                Also on {o.channel} ↗
+              </a>
+            ))}
             <span className="rounded-md bg-muted px-1.5 py-0.5 font-medium text-ink-soft">Zoning: {item.zoning || "not stated"}</span>
             {item.type && <span className="rounded-md bg-muted px-1.5 py-0.5 font-medium text-ink-soft">{item.type}</span>}
             {fit && <span className={`rounded-md px-1.5 py-0.5 font-semibold ring-1 ring-inset ${fit.chip}`}>{fit.label}</span>}

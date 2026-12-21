@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { LAND_TYPES, parcelLinks } from "@/lib/landSearch";
 import { EmptyState, Icon, Spinner } from "@/components/ui";
-import { CHANNELS, mergeListings } from "@/lib/listingMerge";
+import { CHANNELS, listedOn, mergeListings } from "@/lib/listingMerge";
 import { ResultCard, SkeletonCard, clampScore } from "@/components/SiteCard";
+import { parseAcres, parseMinAcres, roundAcres, withMinAcres } from "@/lib/landSize";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // Apify runs are capped at 150 s on their side; stop waiting a little after.
@@ -40,7 +41,10 @@ function save(key, value) {
   }
 }
 
-const scoresKey = (c) => storeKey("scores", c.place, c.purpose, c.preferences);
+// "v3": scores saved before the score breakdown (notes, caps) are not reused.
+const scoresKey = (c) => storeKey("scores-v3", c.place, c.purpose, c.preferences);
+// Only the best sites are shown; the rest are counted.
+const SHOW_TOP = 10;
 
 // Rows can share a site, link and title (search-page rows that differ only in
 // price), so the id adds price and size, then a counter for exact repeats.
@@ -162,6 +166,21 @@ export default function LandSearch() {
   async function findLands(e) {
     e?.preventDefault();
     if (!canSearch) return;
+    startSearch(location, types, preferences);
+  }
+
+  // A one-click change from the "why nothing fits" banner: update the form to
+  // match, then search again.
+  function refine({ loc = listingsSearch.loc, landTypes = listingsSearch.landTypes, prefs = criteria.preferences }) {
+    setLocation(loc);
+    setQuery(loc.name);
+    setSuggestions([]);
+    setTypes(landTypes);
+    setPreferences(prefs);
+    startSearch(loc, landTypes, prefs);
+  }
+
+  function startSearch(location, types, preferences) {
     const place = location.name.split(",")[0];
     setSearchedPlace(place);
     setView("sale");
@@ -174,7 +193,7 @@ export default function LandSearch() {
     setScoreError("");
     setTokens(0);
     setCriteria(next);
-    loadListings();
+    loadListings(location, types);
     // Other matching land (OpenStreetMap) is turned off for now.
     // loadMapped({ ...location, types });
   }
@@ -206,7 +225,7 @@ export default function LandSearch() {
           const got = Object.fromEntries(data.scores.map((s) => [s.id, s]));
           setScores((cur) => ({ ...cur, ...Object.fromEntries(batch.map((l, n) => {
             const g = got[String(n + 1)];
-            return [l.id, g ? { score: g.score, whyItMayFit: g.whyItMayFit, pros: g.pros, concerns: g.concerns, checks: g.checks } : { failed: true }];
+            return [l.id, g ? { score: g.score, whyItMayFit: g.whyItMayFit, pros: g.pros, concerns: g.concerns, checks: g.checks, notes: g.notes, capped: g.capped } : { failed: true }];
           })) }));
           setTokens((t) => t + (data.tokenUsage?.totalTokens || 0));
         })
@@ -290,9 +309,11 @@ export default function LandSearch() {
     let aiError = null;
     const snapshot = () => {
       const entries = [...results.values()];
+      const merged = mergeListings(entries);
       return {
-        listings: mergeListings(entries),
-        channels: entries.map((e) => ({ channel: e.channel, count: e.listings.length, error: e.error })),
+        listings: merged,
+        // Counted after merging, so a site on two portals counts once per portal.
+        channels: entries.map((e) => ({ channel: e.channel, count: merged.filter((l) => listedOn(l, e.channel)).length, error: e.error })),
         aiError,
       };
     };
@@ -382,6 +403,8 @@ export default function LandSearch() {
   const scoredRows = ranked.filter((r) => r.score != null);
   const topScore = scoredRows.length ? clampScore(scoredRows[0].score) : null;
   const scoring = Boolean(criteria) && ranked.some((r) => !(r.id in scores));
+  // Every site scored and none is even a possible fit: explain why.
+  const weak = !listingsLoading && !scoring && scoredRows.length > 0 && topScore < 50;
 
   return (
     <div className="flex flex-1 flex-col lg:flex-row">
@@ -529,12 +552,17 @@ export default function LandSearch() {
               {[
                 ["Sites found", listingsLoading && !saleCount ? null : listingsError ? "—" : saleCount, "text-ink"],
                 ["Best score", topScore ?? (scoring || (listingsLoading && !saleCount) ? null : "—"), "text-primary-ink"],
-                ["Strong fits", scoring && !scoredRows.length ? null : listingsError ? "—" : scoredRows.filter((r) => clampScore(r.score) >= 75).length, "text-emerald-600"],
+                ["Strong fits", (scoring || listingsLoading) && !scoredRows.length ? null : listingsError ? "—" : scoredRows.filter((r) => clampScore(r.score) >= 75).length, "text-emerald-600"],
               ].map(([label, value, tone]) => (
                 <div key={label} className="rounded-xl border border-line bg-surface px-4 py-3">
                   <div className="truncate text-xs font-medium text-ink-faint">{label}</div>
-                  <div className={`mt-0.5 text-2xl font-bold tabular-nums ${tone}`}>
+                  <div className={`mt-0.5 flex items-baseline gap-2 text-2xl font-bold tabular-nums ${tone}`}>
                     {value === null ? <Spinner className="mt-1.5 h-5 w-5 text-ink-faint" /> : value}
+                    {label === "Strong fits" && value === 0 && weak && (
+                      <a href="#why" className="text-xs font-semibold text-primary-ink hover:underline">
+                        See why
+                      </a>
+                    )}
                   </div>
                 </div>
               ))}
@@ -604,6 +632,7 @@ export default function LandSearch() {
               placeName={searchedPlace}
               channel={channel}
               setChannel={setChannel}
+              why={weak && <WhyNoFit rows={scoredRows} criteria={criteria} search={listingsSearch} placeName={searchedPlace} onRefine={refine} />}
             />
           </div>
         )}
@@ -644,11 +673,11 @@ const Faint = ({ children }) => <span className="text-ink-faint">{children}</spa
 
 const LOADING_STEPS = ["Searching land listing sites", "Reading listing details", "Evaluating sites against your criteria", "Ranking the shortlist"];
 
-function BestFitsPanel({ data, ranked, scoring, scoreError, tokens, criteria, loading, error, onRetry, placeName, channel, setChannel }) {
+function BestFitsPanel({ data, ranked, scoring, scoreError, tokens, criteria, loading, error, onRetry, placeName, channel, setChannel, why }) {
   const savedMins = data?.savedAt ? Math.max(1, Math.round((Date.now() - data.savedAt) / 60000)) : null;
   const all = data?.listings || [];
   const channels = (data?.channels || []).filter((c) => c.count > 0);
-  const rows = channel === "all" ? ranked : ranked.filter((l) => l.channel === channel);
+  const rows = channel === "all" ? ranked : ranked.filter((l) => listedOn(l, channel));
   const anyScored = ranked.some((r) => r.score != null);
 
   const waiting = data?.pending?.length ? data.pending : CHANNELS.map((c) => c.name);
@@ -710,6 +739,8 @@ function BestFitsPanel({ data, ranked, scoring, scoreError, tokens, criteria, lo
         </p>
       )}
 
+      {why}
+
       {scoreError && (
         <div className="mt-3">
           <ErrorBox title="Some sites could not be scored" message={scoreError} />
@@ -722,7 +753,7 @@ function BestFitsPanel({ data, ranked, scoring, scoreError, tokens, criteria, lo
         </div>
       ) : (
         <div className="mt-4 grid gap-3">
-          {rows.map((item, i) => {
+          {rows.slice(0, SHOW_TOP).map((item, i) => {
             const scored = item.score != null;
             return (
               <ResultCard
@@ -739,6 +770,12 @@ function BestFitsPanel({ data, ranked, scoring, scoreError, tokens, criteria, lo
         </div>
       )}
 
+      {rows.length > SHOW_TOP && (
+        <p className="mt-3 text-center text-xs text-ink-faint">
+          Showing the top {SHOW_TOP} of {rows.length} sites{channel === "all" ? "" : ` on ${channel}`}.
+        </p>
+      )}
+
       <div className="mt-6 flex flex-col gap-2 text-xs text-ink-faint sm:flex-row sm:items-center sm:justify-between">
         <span>
           Preliminary AI screen from each listing site&apos;s price, size and zoning, which can be out of date. Confirm with the listing broker before acting.
@@ -747,6 +784,96 @@ function BestFitsPanel({ data, ranked, scoring, scoreError, tokens, criteria, lo
         {tokens > 0 && <span className="whitespace-nowrap tabular-nums">{tokens.toLocaleString()} tokens</span>}
       </div>
     </section>
+  );
+}
+
+const median = (xs) => {
+  const v = [...xs].sort((a, b) => a - b);
+  return v.length ? v[Math.floor(v.length / 2)] : null;
+};
+
+// Shown when every site is scored and the best is under 50: the main reasons,
+// counted from each site's checks, and searches likely to do better.
+function WhyNoFit({ rows, criteria, search, placeName, onRefine }) {
+  const n = rows.length;
+  const min = parseMinAcres(criteria.preferences);
+  const sizes = rows.map((r) => r.acres ?? parseAcres(r.size)).filter((a) => a != null);
+  const small = min ? sizes.filter((a) => a < min).length : 0;
+  const poor = (k) => rows.filter((r) => r.checks?.[k] === "poor").length;
+  const unclearLocation = rows.filter((r) => r.checks?.location === "unclear").length;
+  const typical = median(sizes);
+
+  const reasons = [
+    min && small && {
+      count: small,
+      text: `${small === n ? "All" : small} of ${n} are under your ${min}-acre minimum${typical != null ? `; the typical site is ${roundAcres(typical)} acres` : ""}.`,
+    },
+    { count: poor("zoning"), text: `${poor("zoning")} have zoning or a land type that does not suit ${criteria.purpose}, often homesites.` },
+    { count: poor("location"), text: `${poor("location")} are on roads that look wrong for this use, such as quiet side streets.` },
+    { count: poor("price"), text: `${poor("price")} look expensive for their size.` },
+    {
+      count: unclearLocation > n / 2 ? unclearLocation : 0,
+      text: `For ${unclearLocation}, the listing says too little about the road or traffic to judge the location.`,
+    },
+  ]
+    .filter((r) => r && r.count > 0)
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 3);
+
+  const headline =
+    min && small === n
+      ? `None of the ${n} sites meets your ${min}-acre minimum.`
+      : `None of the ${n} sites is a good fit for ${criteria.purpose} in ${placeName}.`;
+
+  const loc = search?.loc;
+  const fixes = [];
+  if (loc?.city && loc.county && loc.county !== loc.city) {
+    fixes.push({
+      label: `Search all of ${loc.county}`,
+      run: () => onRefine({ loc: { ...loc, city: null, kind: "county", name: [loc.county, loc.state, "United States"].filter(Boolean).join(", ") } }),
+    });
+  }
+  if (min && small >= n / 2) {
+    const half = roundAcres(min / 2);
+    const prefs = withMinAcres(criteria.preferences, min, half);
+    if (prefs) fixes.push({ label: `Try ${half}+ acres`, run: () => onRefine({ prefs }) });
+  }
+  if (search && !search.landTypes.includes("commercial")) {
+    fixes.push({ label: `Include ${LAND_TYPES.commercial.label}`, run: () => onRefine({ landTypes: [...search.landTypes, "commercial"] }) });
+  }
+
+  return (
+    <div id="why" className="mt-4 scroll-mt-20 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
+      <div className="flex gap-2.5">
+        <Icon name="alert" className="mt-0.5 h-4 w-4 shrink-0" />
+        <div className="min-w-0">
+          <div className="font-semibold">{headline}</div>
+          {reasons.length > 0 && (
+            <ul className="mt-1.5 list-disc space-y-0.5 pl-4">
+              {reasons.map((r) => (
+                <li key={r.text}>{r.text}</li>
+              ))}
+            </ul>
+          )}
+          <p className="mt-1.5 text-amber-800">The sites below are the closest matches, not recommendations.</p>
+          {fixes.length > 0 && (
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <span className="text-xs font-semibold uppercase tracking-wider text-amber-800">Try instead</span>
+              {fixes.map((f) => (
+                <button
+                  key={f.label}
+                  type="button"
+                  onClick={f.run}
+                  className="rounded-full border border-amber-300 bg-white px-3 py-1 text-xs font-semibold text-amber-900 hover:border-amber-500 hover:bg-amber-100"
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
   );
 }
 

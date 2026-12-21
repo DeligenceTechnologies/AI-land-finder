@@ -1,4 +1,5 @@
 import OpenAI from "openai";
+import { parseAcres, parseMinAcres, roundAcres } from "@/lib/landSize";
 
 // Scores land listings (found by /api/lands/listings) against the user's
 // intended use and site criteria. The browser sends listings in small batches
@@ -6,6 +7,7 @@ import OpenAI from "openai";
 export const config = { maxDuration: 60 };
 
 const MAX_LISTINGS = 30;
+const CHECK_NAMES = { size: "size", zoning: "zoning", location: "location", price: "price" };
 
 function extractJson(text) {
   try {
@@ -17,30 +19,6 @@ function extractJson(text) {
   } catch {
     return null;
   }
-}
-
-// Reads a minimum lot size from criteria such as "2+ acres" or "at least 1 acre".
-function parseMinAcres(preferences) {
-  const text = preferences.toLowerCase();
-  const patterns = [
-    /(\d+(?:\.\d+)?)\s*\+\s*(?:acres?|ac)\b/,
-    /(?:at least|minimum(?: of)?|min\.?)\s*(\d+(?:\.\d+)?)\s*(?:acres?|ac)\b/,
-    /(\d+(?:\.\d+)?)\s*(?:acres?|ac)\s*(?:or more|plus|minimum)/,
-    /(\d+(?:\.\d+)?)\s*(?:to|-)\s*\d+(?:\.\d+)?\s*(?:acres?|ac)\b/,
-  ];
-  for (const pattern of patterns) {
-    const match = text.match(pattern);
-    if (match) return parseFloat(match[1]);
-  }
-  return null;
-}
-
-function parseAcres(size) {
-  const text = String(size || "");
-  const acres = text.match(/(\d[\d,]*(?:\.\d+)?)\+?\s*(?:acres?|ac)\b/i);
-  if (acres) return parseFloat(acres[1].replace(/,/g, ""));
-  const sqft = text.match(/(\d[\d,]*(?:\.\d+)?)\s*(?:sq\.?\s*ft|sf|square feet)\b/i);
-  return sqft ? parseFloat(sqft[1].replace(/,/g, "")) / 43560 : null;
 }
 
 export default async function handler(req, res) {
@@ -82,13 +60,16 @@ Step 2: judge EVERY listing below on four checks, using its title/address, size,
   - zoning: does the zoning, or failing that the property type / link, suit the use?
   - location: does the address suggest a suitable road or area (major road, highway, interstate, pike, boulevard, commercial corridor vs. a quiet residential street or rural road)?
   - price: is the asking price reasonable for the size and use? "unclear" if no price.
-  Each check is "good", "unclear" or "poor".
+  Each check is "good", "unclear" or "poor", with a note of at most 6 words giving the fact behind it (e.g. size "0.09 acres, wants 1", zoning "residential homesite", location "quiet side street", price "$249,900, fair for size").
 Step 3: score 0-100:
   - 80-100: size and zoning/type are good, location good, nothing rules it out.
   - 60-79: no check is poor, but one or two are unclear.
   - 40-59: one check is poor but the site could still work, or most checks are unclear.
-  - 0-39: fails a hard requirement from the client's criteria (e.g. under the minimum size) or the land type clearly does not suit the use.
-  Spread the scores: rank sites against each other honestly; do not give most sites the same score.
+  - 1-39: fails a hard requirement from the client's criteria (e.g. under the minimum size) or the land type clearly does not suit the use. Grade inside this band too:
+      25-39 misses narrowly or on one point (e.g. 0.8 acres against a 1-acre minimum, commercial zoning, main road),
+      10-24 misses clearly but has something going for it (right zoning, good road, fair price),
+      1-9 fails on almost everything (e.g. a tiny residential lot on a side street).
+  Never give 0. Spread the scores: rank sites against each other honestly, even when none fit well; do not give most sites the same score.
 
 For each listing write:
   - summary: 2-3 specific sentences on why it does or does not suit THIS use, naming the actual size, zoning, road and price. No generic filler.
@@ -100,7 +81,7 @@ Listings:
 ${JSON.stringify(rows)}
 
 Return ONLY JSON:
-{"scores":[{"id":"","score":0,"checks":{"size":"good","zoning":"unclear","location":"good","price":"unclear"},"summary":"","pros":[],"concerns":[]}]}
+{"scores":[{"id":"","score":"<integer 1-100>","checks":{"size":"good","zoning":"unclear","location":"good","price":"unclear"},"notes":{"size":"","zoning":"","location":"","price":""},"summary":"","pros":[],"concerns":[]}]}
 `;
 
   try {
@@ -119,23 +100,42 @@ Return ONLY JSON:
     const scores = parsed.scores
       .filter((s) => known.has(String(s.id)))
       .map((s) => {
-        let score = Math.max(0, Math.min(100, Math.round(Number(s.score) || 0)));
+        let score = Math.max(0, Math.min(100, Math.round(parseFloat(s.score) || 0)));
         let why = String(s.summary || s.whyItMayFit || "").trim();
         const list = (v) => (Array.isArray(v) ? v.map((x) => String(x).trim()).filter(Boolean).slice(0, 3) : []);
         const concerns = list(s.concerns);
         const checks = Object.fromEntries(
           ["size", "zoning", "location", "price"].map((k) => [k, ["good", "unclear", "poor"].includes(s.checks?.[k]) ? s.checks[k] : "unclear"])
         );
-        // The model sometimes rates undersized lots highly, so enforce the minimum here.
+        const notes = Object.fromEntries(
+          ["size", "zoning", "location", "price"].map((k) => [k, String(s.notes?.[k] || "").trim().slice(0, 60)])
+        );
+        // Size is known exactly when the listing gives it, so state it plainly.
         const acres = parseAcres(known.get(String(s.id)).size);
-        if (minAcres && acres !== null && acres < minAcres && score > 45) {
-          score = 45;
-          concerns.unshift(`Below the ${minAcres}-acre minimum (${Math.round(acres * 100) / 100} acres listed)`);
+        if (acres !== null) notes.size = minAcres ? `${roundAcres(acres)} of ${minAcres} acre${minAcres === 1 ? "" : "s"} wanted` : `${roundAcres(acres)} acres`;
+        // Why a score was held down, shown on the card.
+        let capped = "";
+        // The model sometimes rates undersized lots highly, so enforce the minimum here.
+        if (minAcres && acres !== null && acres < minAcres) {
           checks.size = "poor";
+          if (score > 45) {
+            score = 45;
+            capped = `Capped at 45: below your ${minAcres}-acre minimum`;
+            concerns.unshift(`Below the ${minAcres}-acre minimum (${roundAcres(acres)} acres listed)`);
+          }
         }
+        // The model can still give every weak site 0, which ranks nothing. Keep a
+        // floor from the four checks (good 10, unclear 5, poor 0 each), so a
+        // weak site with good zoning and price still ranks above one with none.
+        const floor = Object.values(checks).reduce((n, c) => n + (c === "good" ? 10 : c === "unclear" ? 5 : 0), 0);
+        score = Math.max(score, floor, 1);
         // Keep the score in line with the checks: a poor check cannot be a strong fit.
-        if (Object.values(checks).includes("poor")) score = Math.min(score, 59);
-        return { id: String(s.id), score, whyItMayFit: why, pros: list(s.pros), concerns: concerns.slice(0, 3), checks };
+        const poor = Object.keys(checks).filter((k) => checks[k] === "poor");
+        if (poor.length && score > 59) {
+          score = 59;
+          capped = `Capped at 59: ${poor.map((k) => CHECK_NAMES[k]).join(" and ")} marked poor`;
+        }
+        return { id: String(s.id), score, whyItMayFit: why, pros: list(s.pros), concerns: concerns.slice(0, 3), checks, notes, capped, acres };
       });
 
     const usage = completion.usage || {};
