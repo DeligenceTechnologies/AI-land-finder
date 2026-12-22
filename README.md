@@ -273,11 +273,13 @@ land-finder/
 
 **`pages/index.js`**
 
-The page. `components/LandSearch.js` holds the form (intended use, site criteria, location, land types) and the ranked results.
+The page. `components/LandSearch.js` holds the form (intended use, site criteria, location, land types) and the ranked results. Locations are limited to the USA and Canada. Results can be sorted by match, price, land size or price per square foot (`lib/siteSort.js`). Nothing is shown until every listing is gathered and rated; then the best 10 appear, whatever they score.
+
+To keep token use low, each search reads six sites once each: Crexi, PropertyShark, LandSearch, Compass, LoopNet and Zillow (in Canada: Realtor.ca, Spacelist, LoopNet and Zillow). These are marked `main` in `CHANNELS`, `lib/listingMerge.js`. The one request to a site covers the place and the counties around it, and gives the intended use, lot size and criteria so that the best matches come first. Scoring also has two steps: every listing gets a short score, then explanations are written only for the sites on screen. Lots under half the minimum size are marked poor without using AI. Lots more than 75 miles away are left out of the best 10 (`pages/api/lands/distances.js`).
 
 **`pages/api/lands/listings.js`** and **`pages/api/lands/rank.js`**
 
-Find land for sale in the chosen place on the listing sites, then score each listing against the intended use and site criteria with OpenAI.
+Find land for sale in the chosen place on the listing sites, then score each listing against the intended use and site criteria with OpenAI. The sites are listed in `CHANNELS` in `lib/listingMerge.js`: LoopNet, Crexi, PropertyShark, LandSearch, Compass and Zillow for the USA; Realtor.ca, Spacelist, LoopNet and Zillow for Canada. LandWatch, LandAndFarm and Redfin are also listed there but not searched unless marked `main`. Most are read through OpenAI's web search (`lib/webListings.js`), at roughly 10,000 tokens a site; LoopNet and Zillow need Tavily, and Zillow's search pages are read without AI (`lib/zillowPages.js`). Prices are copied by AI and can occasionally be wrong, so confirm them on the listing page.
 
 **`.env.local`**
 
@@ -328,12 +330,12 @@ If using Tavily-based retrieval, also configure:
 
 TAVILY_API_KEY=your_tavily_api_key
 
-For fuller land listings on the Lands page, add an Apify token. LandWatch, LoopNet and Crexi are then read with Apify scrapers instead of Tavily (LandSearch and Zillow still use Tavily):
+Optionally, add an Apify token to read a site with an Apify scraper first, and like the other sites only if that finds nothing. The LandWatch scraper is used only when LandWatch is marked `main` in `CHANNELS`:
 
 APIFY_API_TOKEN=your_apify_api_token
-# Optional: swap scrapers or change the per-scraper result cap (default 100)
+# Optional: swap the scraper, add one for LoopNet and Crexi (off by default), or change the per-scraper result cap (default 100)
 APIFY_LANDWATCH_ACTOR=scrapersdelight~landwatch-land-scraper
-APIFY_CRE_ACTOR=tristana~cre-loopnet-crexi-scraper
+APIFY_CRE_ACTOR=
 APIFY_MAX_RESULTS=100
 
 Use the pricing applicable to your selected model. These rates are used to estimate model token costs.
@@ -454,7 +456,7 @@ Users should not treat generated explanations as independently verified property
 
 ### Cost estimates
 
-Displayed token counts reflect the usage reported by the OpenAI API.
+Displayed token counts reflect the usage reported by the OpenAI API. On the Lands page they cover finding the listings and scoring them, but not any web-search fee OpenAI charges per call.
 
 Estimated costs depend on the configured model rates and may not represent the complete amount billed for the request.
 

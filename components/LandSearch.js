@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { LAND_TYPES, parcelLinks } from "@/lib/landSearch";
 import { EmptyState, Icon, Spinner } from "@/components/ui";
-import { CHANNELS, listedOn, mergeListings } from "@/lib/listingMerge";
+import { CHANNELS, channelsIn, listedOn, mergeListings, townOf } from "@/lib/listingMerge";
 import { ResultCard, SkeletonCard, clampScore } from "@/components/SiteCard";
-import { parseAcres, parseMinAcres, roundAcres, withMinAcres } from "@/lib/landSize";
+import { parseAcres, parseMaxAcres, parseMinAcres, roundAcres, tooSmall, withMinAcres } from "@/lib/landSize";
+import { SORTS, sortSites } from "@/lib/siteSort";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // Apify runs are capped at 150 s on their side; stop waiting a little after.
@@ -11,6 +12,8 @@ const SCRAPER_WAIT_MS = 180000;
 const CHECK_EVERY_MS = 5000;
 // Listings scored per AI request; batches run at the same time.
 const SCORE_BATCH = 10;
+// Explanations are long, so smaller batches appear sooner.
+const EXPLAIN_BATCH = 5;
 const failure = (e) => (e instanceof TypeError ? "The connection dropped" : e.message || "Search failed");
 // A finished search is saved in the browser and reused for the same place and
 // land types (listings) or the same criteria (scores) for 30 minutes, because
@@ -29,22 +32,42 @@ function readSaved(key) {
   return null;
 }
 
-function save(key, value) {
+function save(key, value, at = Date.now()) {
   try {
     for (let i = localStorage.length - 1; i >= 0; i--) {
       const k = localStorage.key(i);
       if (k?.startsWith(STORE_PREFIX) && k !== key && !readSaved(k)) localStorage.removeItem(k);
     }
-    localStorage.setItem(key, JSON.stringify({ at: Date.now(), value }));
+    localStorage.setItem(key, JSON.stringify({ at, value }));
   } catch {
     // Storage full or blocked: the search still works, it just is not reused.
   }
 }
 
-// "v3": scores saved before the score breakdown (notes, caps) are not reused.
-const scoresKey = (c) => storeKey("scores-v3", c.place, c.purpose, c.preferences);
-// Only the best sites are shown; the rest are counted.
+// "v4": scores saved before explanations became a separate step are not reused.
+const scoresKey = (c) => storeKey("scores-v4", c.place, c.purpose, c.preferences);
+// Wait this long before explaining the sites on screen, so flicking through the
+// sort orders does not pay for each one.
+const EXPLAIN_DELAY_MS = 700;
+
+// One AI request about some listings. Sends short ids, because the model copies
+// "1".."10" back reliably and long URLs not; returns the answers in batch order.
+async function askAi(step, criteria, batch) {
+  const res = await fetch("/api/lands/rank", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ...criteria, step, listings: batch.map((l, n) => ({ ...l, id: String(n + 1) })) }),
+  });
+  const data = await res.json().catch(() => ({ error: `The server returned an error (${res.status})` }));
+  if (!res.ok || data.error) throw new Error(data.error || "AI scoring failed");
+  const got = new Map((data.scores || data.sites).map(({ id, ...rest }) => [id, rest]));
+  return { answers: batch.map((_, n) => got.get(String(n + 1)) || null), tokens: data.tokenUsage?.totalTokens || 0 };
+}
+
+// Only this many of the best sites are shown.
 const SHOW_TOP = 10;
+// Below this score a site is not even a possible fit (see fitLevel).
+const POSSIBLE_FIT = 50;
 
 // Rows can share a site, link and title (search-page rows that differ only in
 // price), so the id adds price and size, then a counter for exact repeats.
@@ -57,6 +80,91 @@ function withIds(rows) {
     return { ...l, id: n > 1 ? `${base}#${n}` : base };
   });
 }
+
+// Rates every row that has no score yet and returns all the scores by id. A batch
+// that fails is tried once more; rows still without a score are left out.
+async function rateAll(rows, criteria, known, { onProgress, onTokens }) {
+  const min = parseMinAcres(criteria.preferences);
+  const scores = { ...known };
+  for (const l of rows) {
+    const small = !scores[l.id] && tooSmall(l.size, min);
+    if (small) scores[l.id] = small;
+  }
+  let error = "";
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const ask = rows.filter((l) => !scores[l.id]);
+    const batches = [];
+    for (let i = 0; i < ask.length; i += SCORE_BATCH) batches.push(ask.slice(i, i + SCORE_BATCH));
+    await Promise.all(
+      batches.map(async (batch) => {
+        try {
+          const { answers, tokens } = await askAi("score", criteria, batch);
+          batch.forEach((l, n) => answers[n] && (scores[l.id] = answers[n]));
+          onTokens(tokens);
+        } catch (e) {
+          error = failure(e);
+        }
+        onProgress(rows.filter((l) => scores[l.id]).length);
+      })
+    );
+  }
+  const missing = rows.filter((l) => !scores[l.id]).length;
+  return { scores, error: missing ? `${missing} of ${rows.length} sites could not be rated. ${error}`.trim() : "" };
+}
+
+// Waits for a scraper run to end; null if it takes too long or cannot be reached.
+async function waitForRun(post, run, live) {
+  const giveUp = Date.now() + SCRAPER_WAIT_MS;
+  let misses = 0;
+  while (live() && Date.now() < giveUp && misses < 3) {
+    await sleep(CHECK_EVERY_MS);
+    try {
+      const r = await post({ action: "check", run });
+      if (r.done) return r;
+    } catch {
+      misses += 1;
+    }
+  }
+  return null;
+}
+
+// The counties a search covers besides the place itself: its own and up to three
+// around it, as "Williamson County, TN". Empty if they cannot be looked up.
+async function countiesAround(loc) {
+  const name = (c) => [c.county, c.state].filter(Boolean).join(", ");
+  const own = loc.county ? name({ county: loc.county, state: loc.stateCode || loc.state }) : null;
+  const nearby = await fetch(`/api/lands/nearby?lat=${loc.lat}&lon=${loc.lon}`)
+    .then((res) => (res.ok ? res.json() : { counties: [] }))
+    .then((d) => d.counties.map(name))
+    .catch(() => []);
+  // A county search already covers its own county.
+  return [...(own && loc.city ? [own] : []), ...nearby.filter((c) => c !== own).slice(0, 3)];
+}
+
+// Lots in towns further than this from the searched place are left out.
+const MAX_MILES = 75;
+
+// The towns, out of these, that are too far away. known holds the towns already
+// looked up. A failed lookup drops nothing.
+async function farTowns(loc, towns, known) {
+  const ask = [...new Set(towns)].filter((t) => t && !(t in known));
+  if (ask.length) {
+    const distances = await fetch("/api/lands/distances", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ lat: loc.lat, lon: loc.lon, towns: ask }),
+    })
+      .then((res) => (res.ok ? res.json() : { distances: {} }))
+      .then((d) => d.distances)
+      .catch(() => ({}));
+    for (const t of ask) known[t] = distances[t] ?? null;
+  }
+  return towns.filter((t) => known[t] > MAX_MILES);
+}
+
+const unreadIn = (entries) => entries.filter((e) => e.error).map((e) => ({ channel: e.channel, error: e.error }));
+
+const listNames = (names) => names.join(", ").replace(/, ([^,]*)$/, " and $1");
 
 // Example searches that match well: specific uses with numeric, checkable
 // criteria (size range, zoning, road type).
@@ -107,7 +215,7 @@ export default function LandSearch() {
   const [scoreError, setScoreError] = useState("");
   const [tokens, setTokens] = useState(0);
   const scoreRun = useRef(0);
-  const scoringIds = useRef(new Set());
+  const explainingIds = useRef(new Set());
   const [query, setQuery] = useState("");
   const [suggestions, setSuggestions] = useState([]);
   const [searching, setSearching] = useState(false);
@@ -122,12 +230,13 @@ export default function LandSearch() {
   const [listingsLoading, setListingsLoading] = useState(false);
   const [listingsError, setListingsError] = useState("");
   const [channel, setChannel] = useState("all");
+  const [sort, setSort] = useState("match");
+  const [stage, setStage] = useState({ step: 0, text: "" });
   const [view, setView] = useState("sale");
   const [searchedPlace, setSearchedPlace] = useState("");
   const [mappedSearch, setMappedSearch] = useState(null);
   const [listingsSearch, setListingsSearch] = useState(null);
   const timer = useRef(null);
-  const listingsRun = useRef(0);
 
   useEffect(() => {
     clearTimeout(timer.current);
@@ -181,67 +290,45 @@ export default function LandSearch() {
   }
 
   function startSearch(location, types, preferences) {
-    const place = location.name.split(",")[0];
-    setSearchedPlace(place);
+    setSearchedPlace(location.name.split(",")[0]);
     setView("sale");
-    // A new search: forget earlier scores, even for the same listings.
-    scoreRun.current += 1;
-    scoringIds.current = new Set();
     const next = { purpose: purpose.trim(), preferences: preferences.trim(), place: location.name };
-    // Same criteria within 30 minutes: start from the scores given last time.
-    setScores(readSaved(scoresKey(next))?.value || {});
-    setScoreError("");
-    setTokens(0);
     setCriteria(next);
-    loadListings(location, types);
+    runSearch(location, types, next);
     // Other matching land (OpenStreetMap) is turned off for now.
     // loadMapped({ ...location, types });
   }
 
-  // Scores every listing not yet scored, once the site searches are done (and
-  // again for rows a scraper adds later).
-  useEffect(() => {
-    if (!criteria || listingsLoading || !listings?.listings?.length) return;
-    const run = scoreRun.current;
-    const todo = withIds(listings.listings).filter((l) => !(l.id in scores) && !scoringIds.current.has(l.id));
-    if (!todo.length) return;
-    todo.forEach((l) => scoringIds.current.add(l.id));
+  // Writes the reasons behind the scores of the given sites (those on screen).
+  function explainSites(rows) {
+    const todo = rows.filter((l) => !explainingIds.current.has(l.id));
+    for (let i = 0; i < todo.length; i += EXPLAIN_BATCH) explainBatch(todo.slice(i, i + EXPLAIN_BATCH));
+  }
 
-    for (let i = 0; i < todo.length; i += SCORE_BATCH) {
-      const batch = todo.slice(i, i + SCORE_BATCH);
-      fetch("/api/lands/rank", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        // Short ids: the model copies "1".."10" back reliably, long URLs not.
-        body: JSON.stringify({ ...criteria, listings: batch.map((l, n) => ({ ...l, id: String(n + 1) })) }),
+  function explainBatch(batch) {
+    const run = scoreRun.current;
+    batch.forEach((l) => explainingIds.current.add(l.id));
+    const update = (changes) =>
+      setScores((cur) => ({ ...cur, ...Object.fromEntries(batch.map((l, n) => [l.id, { ...cur[l.id], ...changes(n) }])) }));
+    update(() => ({ explainFailed: false }));
+    askAi("explain", criteria, batch)
+      .then(({ answers, tokens }) => {
+        if (run !== scoreRun.current) return;
+        update((n) => (answers[n] ? { ...answers[n], explained: true } : { explainFailed: true }));
+        setTokens((t) => t + tokens);
       })
-        .then(async (res) => {
-          const data = await res.json().catch(() => ({ error: `The server returned an error (${res.status})` }));
-          if (!res.ok || data.error) throw new Error(data.error || "AI scoring failed");
-          return data;
-        })
-        .then((data) => {
-          if (run !== scoreRun.current) return;
-          const got = Object.fromEntries(data.scores.map((s) => [s.id, s]));
-          setScores((cur) => ({ ...cur, ...Object.fromEntries(batch.map((l, n) => {
-            const g = got[String(n + 1)];
-            return [l.id, g ? { score: g.score, whyItMayFit: g.whyItMayFit, pros: g.pros, concerns: g.concerns, checks: g.checks, notes: g.notes, capped: g.capped } : { failed: true }];
-          })) }));
-          setTokens((t) => t + (data.tokenUsage?.totalTokens || 0));
-        })
-        .catch((err) => {
-          if (run !== scoreRun.current) return;
-          setScoreError(failure(err));
-          setScores((cur) => ({ ...cur, ...Object.fromEntries(batch.map((l) => [l.id, { failed: true }])) }));
-        });
-    }
-  }, [criteria, listings, listingsLoading, scores]);
+      .catch(() => {
+        if (run === scoreRun.current) update(() => ({ explainFailed: true }));
+      })
+      .finally(() => {
+        if (run === scoreRun.current) batch.forEach((l) => explainingIds.current.delete(l.id));
+      });
+  }
 
   // Keep the scores given so far, so a repeat search shows the same ones.
   useEffect(() => {
     if (!criteria) return;
-    const good = Object.fromEntries(Object.entries(scores).filter(([, s]) => !s.failed));
-    if (Object.keys(good).length) save(scoresKey(criteria), good);
+    if (Object.keys(scores).length) save(scoresKey(criteria), scores);
   }, [criteria, scores]);
 
   // The map search alone, so it can be retried without redoing the listings.
@@ -266,32 +353,27 @@ export default function LandSearch() {
     }
   }
 
-  // Vercel stops a request after about a minute and the whole search takes
-  // longer, so it runs as short requests. Every listing site is searched at
-  // once (5-10 s each) and rows show as each answers. Apify scrapers run beside
-  // them (often 1-2 min); when one finishes with rows, they replace the search
-  // rows for its sites, but the search does not wait for them.
-  async function loadListings(loc = location, landTypes = types, { fresh = false } = {}) {
-    const run = ++listingsRun.current;
-    const live = () => run === listingsRun.current;
+  // One whole search: read each site once, for the place and the counties around
+  // it, rate every listing, and only then show the best ones.
+  async function runSearch(loc, landTypes, criteria, { fresh = false } = {}) {
+    const run = ++scoreRun.current;
+    const live = () => run === scoreRun.current;
+    explainingIds.current = new Set();
     setListingsSearch({ loc, landTypes });
     setListingsError("");
+    setScoreError("");
     setListings(null);
+    setScores({});
+    setTokens(0);
     setChannel("all");
+    setSort("match");
+    setListingsLoading(true);
 
     const base = {
       place: loc.city || loc.county || loc.name.split(",")[0],
       state: loc.stateCode || loc.state || "",
       types: landTypes,
     };
-    const savedKey = storeKey("listings", base.place, base.state, [...landTypes].sort().join(","));
-    const saved = !fresh && readSaved(savedKey);
-    if (saved) {
-      setListings({ ...saved.value, pending: [], scraping: [], savedAt: saved.at });
-      setListingsLoading(false);
-      return;
-    }
-    setListingsLoading(true);
     const post = async (body) => {
       const res = await fetch("/api/lands/listings", {
         method: "POST",
@@ -302,83 +384,113 @@ export default function LandSearch() {
       if (!res.ok || data.error) throw new Error(data.error || "Listing search failed");
       return data;
     };
-
-    const results = new Map();
-    const pending = new Set(CHANNELS.map((c) => c.name));
-    const scraping = new Set();
-    let aiError = null;
-    const snapshot = () => {
-      const entries = [...results.values()];
-      const merged = mergeListings(entries);
-      return {
-        listings: merged,
-        // Counted after merging, so a site on two portals counts once per portal.
-        channels: entries.map((e) => ({ channel: e.channel, count: merged.filter((l) => listedOn(l, e.channel)).length, error: e.error })),
-        aiError,
-      };
-    };
-    const publish = () => {
-      if (!live()) return;
-      setListings({ ...snapshot(), pending: [...pending], scraping: [...scraping] });
-    };
-    const settle = (entry) => {
-      pending.delete(entry.channel);
-      if (entry.aiError) aiError = entry.aiError;
-      // Scraped rows are more complete; keep them over search rows.
-      if (!results.get(entry.channel)?.scraped || entry.scraped) results.set(entry.channel, entry);
-      publish();
-    };
-    const searchSite = (channel) =>
-      post({ action: "site", channel })
-        .catch((e) => ({ channel, listings: [], error: failure(e) }))
-        .then(settle);
-
-    // Waits for one scraper run and swaps in its rows for each site it found any on.
-    const watch = async (scraperRun) => {
-      scraperRun.channels.forEach((c) => scraping.add(c));
-      publish();
-      const giveUp = Date.now() + SCRAPER_WAIT_MS;
-      let misses = 0;
-      try {
-        while (Date.now() < giveUp && misses < 3) {
-          await sleep(CHECK_EVERY_MS);
-          if (!live()) return;
-          try {
-            const r = await post({ action: "check", run: scraperRun });
-            if (!r.done) continue;
-            r.entries.filter((e) => !e.error && e.listings.length).forEach((e) => settle({ ...e, scraped: true }));
-            return;
-          } catch {
-            misses += 1;
-          }
-        }
-      } finally {
-        scraperRun.channels.forEach((c) => scraping.delete(c));
-        publish();
-      }
+    const progress = (step, text) => live() && setStage({ step, text });
+    const channels = channelsIn(loc.country);
+    const spend = (n) => live() && n && setTokens((t) => t + n);
+    // One site, asked for land that suits the user's use and criteria.
+    const readSite = async (channel, near) => {
+      const entry = await post({ action: "site", channel, use: criteria.purpose, focus: criteria.preferences, near });
+      spend(entry.tokens);
+      return entry;
     };
 
-    const failedAll = () => {
-      const entries = [...results.values()];
-      if (!live() || scraping.size || !entries.length || !entries.every((e) => e.error)) return;
-      setListings(null);
-      setListingsError(`No listing site answered: ${[...new Set(entries.map((e) => e.error))].join("; ")}`);
-    };
-
-    const scrapers = post({ action: "start" })
-      .then((start) => Promise.all(start.runs.map(watch)))
-      .catch(() => {});
     try {
-      await Promise.all(CHANNELS.map((c) => searchSite(c.name)));
-      failedAll();
+      const savedKey = storeKey("listings-v6", base.place, base.state, [...landTypes].sort().join(","), criteria.purpose, criteria.preferences);
+      const saved = !fresh && readSaved(savedKey);
+      let found = saved?.value;
+      if (!found) {
+        progress(0, "Finding the counties around it…");
+        const near = await countiesAround(loc);
+        if (!live()) return;
+        found = await gather({ names: channels.map((c) => c.name), near, post, readSite, progress, live });
+        if (!live()) return;
+      }
+
+      // Same criteria within 30 minutes: start from the scores given last time.
+      const known = {};
+      let rows = withIds(found.listings);
+      const rating = (n) => progress(2, `Rating every site against your criteria: ${n} of ${rows.length}…`);
+      rating(0);
+      const { scores, error } = await rateAll(rows, criteria, readSaved(scoresKey(criteria))?.value || {}, {
+        onProgress: rating,
+        onTokens: spend,
+      });
+      if (!live()) return;
+      // Check where the best sites are, and drop those too far away, until every
+      // one of the best SHOW_TOP is near enough.
+      for (;;) {
+        const best = rows
+          .filter((l) => scores[l.id])
+          .sort((a, b) => clampScore(scores[b.id].score) - clampScore(scores[a.id].score))
+          .slice(0, SHOW_TOP);
+        progress(2, "Checking that the best sites are close enough…");
+        const far = await farTowns(loc, best.map((l) => townOf(l.title)), known);
+        if (!live()) return;
+        if (!far.length) break;
+        found = { ...found, listings: found.listings.filter((l) => !far.includes(townOf(l.title))) };
+        rows = withIds(found.listings);
+      }
+
+      if (!found.listings.length && found.unread.length === channels.length) {
+        throw new Error(`No listing site answered: ${[...new Set(found.unread.map((u) => u.error))].join("; ")}`);
+      }
+      if (found.listings.length) {
+        // Keep the time of the original search: the listings are that old.
+        save(savedKey, found, saved?.at);
+        if (!withIds(found.listings).some((l) => scores[l.id])) throw new Error(error);
+      }
+      setScores(scores);
+      setScoreError(error);
+      setListings({ ...found, savedAt: saved?.at });
+    } catch (e) {
+      if (live()) setListingsError(failure(e));
     } finally {
       if (live()) setListingsLoading(false);
     }
-    await scrapers;
-    failedAll();
-    // Save only a finished search with listings, so a repeat shows the full set.
-    const done = snapshot();
-    if (live() && done.listings.length) save(savedKey, done);
+  }
+
+  // Listings from every site. Vercel stops a request after about a minute, so it
+  // runs as short requests. A site with an Apify scraper set up is read by that,
+  // and like the others only if the scraper finds nothing.
+  async function gather({ names, near, post, readSite, progress, live }) {
+    const entries = [];
+    const waiting = new Set(names);
+    const report = () => {
+      const n = entries.reduce((sum, e) => sum + e.listings.length, 0);
+      progress(n ? 1 : 0, `${n ? `${n} listings so far. ` : ""}Checking ${listNames([...waiting])}…`);
+    };
+    const settle = (entry) => {
+      waiting.delete(entry.channel);
+      entries.push(entry);
+      if (waiting.size) report();
+    };
+    const searchSite = (channel) =>
+      readSite(channel, near)
+        .catch((e) => ({ channel, listings: [], error: failure(e) }))
+        .then(settle);
+
+    const watch = async (scraperRun) => {
+      const result = await waitForRun(post, scraperRun, live);
+      if (!live()) return;
+      const read = (result?.entries || []).filter((e) => names.includes(e.channel) && !e.error && e.listings.length);
+      read.forEach(settle);
+      const got = read.map((e) => e.channel);
+      await Promise.all(scraperRun.channels.filter((n) => names.includes(n) && !got.includes(n)).map(searchSite));
+    };
+
+    report();
+    const { runs } = await post({ action: "start", channels: names }).catch(() => ({ runs: [] }));
+    const scraped = new Set(runs.flatMap((r) => r.channels));
+    await Promise.all([...names.filter((n) => !scraped.has(n)).map(searchSite), ...runs.map(watch)]);
+
+    // In a fixed order, so the same answers always merge the same way.
+    const order = CHANNELS.map((c) => c.name);
+    entries.sort((a, b) => order.indexOf(a.channel) - order.indexOf(b.channel));
+    return {
+      listings: mergeListings(entries),
+      unread: unreadIn(entries),
+      aiError: entries.find((e) => e.aiError)?.aiError || null,
+    };
   }
 
   const busy = loading || listingsLoading;
@@ -392,19 +504,18 @@ export default function LandSearch() {
   const saleCount = listings?.listings?.length || 0;
   const canSearch = Boolean(location && types.length && purpose.trim() && preferences.trim() && !busy);
 
-  // Listings with their AI score, best first; unscored ones last.
+  // Rated sites, best first.
   const ranked = useMemo(
     () =>
       withIds(listings?.listings || [])
+        .filter((l) => scores[l.id])
         .map((l) => ({ ...l, ...scores[l.id] }))
-        .sort((a, b) => (b.score == null ? -1 : clampScore(b.score)) - (a.score == null ? -1 : clampScore(a.score))),
+        .sort((a, b) => clampScore(b.score) - clampScore(a.score)),
     [listings, scores]
   );
-  const scoredRows = ranked.filter((r) => r.score != null);
-  const topScore = scoredRows.length ? clampScore(scoredRows[0].score) : null;
-  const scoring = Boolean(criteria) && ranked.some((r) => !(r.id in scores));
-  // Every site scored and none is even a possible fit: explain why.
-  const weak = !listingsLoading && !scoring && scoredRows.length > 0 && topScore < 50;
+  const topScore = ranked.length ? clampScore(ranked[0].score) : null;
+  // No site is even a possible fit: explain why.
+  const weak = ranked.length > 0 && topScore < POSSIBLE_FIT;
 
   return (
     <div className="flex flex-1 flex-col lg:flex-row">
@@ -476,7 +587,7 @@ export default function LandSearch() {
                 setLocation(null);
               }}
               autoComplete="off"
-              placeholder="e.g. Nashville, TN or Maricopa County"
+              placeholder="US or Canada, e.g. Nashville, TN or Calgary, AB"
               className={INPUT_CLASS}
             />
             {searching && <Spinner className="absolute right-3 top-3.5 h-4 w-4 text-ink-faint" />}
@@ -495,7 +606,7 @@ export default function LandSearch() {
           </div>
           {locError && <p className="mt-1.5 text-xs text-rose-600">{locError}</p>}
           {!locError && query && !location && !searching && suggestions.length === 0 && query.trim().length >= 2 && (
-            <p className="mt-1.5 text-xs text-ink-faint">Choose a place from the suggestions.</p>
+            <p className="mt-1.5 text-xs text-ink-faint">Choose a place from the suggestions. Only places in the USA and Canada are covered.</p>
           )}
 
           <div className="mt-5">
@@ -550,9 +661,9 @@ export default function LandSearch() {
           <div aria-live="polite">
             <div className="mb-5 grid grid-cols-3 gap-3">
               {[
-                ["Sites found", listingsLoading && !saleCount ? null : listingsError ? "—" : saleCount, "text-ink"],
-                ["Best score", topScore ?? (scoring || (listingsLoading && !saleCount) ? null : "—"), "text-primary-ink"],
-                ["Strong fits", (scoring || listingsLoading) && !scoredRows.length ? null : listingsError ? "—" : scoredRows.filter((r) => clampScore(r.score) >= 75).length, "text-emerald-600"],
+                ["Sites rated", listingsLoading ? null : listingsError ? "—" : ranked.length, "text-ink"],
+                ["Best score", listingsLoading ? null : topScore ?? "—", "text-primary-ink"],
+                ["Strong fits", listingsLoading ? null : listingsError ? "—" : ranked.filter((r) => clampScore(r.score) >= 75).length, "text-emerald-600"],
               ].map(([label, value, tone]) => (
                 <div key={label} className="rounded-xl border border-line bg-surface px-4 py-3">
                   <div className="truncate text-xs font-medium text-ink-faint">{label}</div>
@@ -572,7 +683,7 @@ export default function LandSearch() {
                 turned off for now; only the ranked sites for sale are shown.
             <div role="tablist" aria-label="Result type" className="mb-4 flex gap-1 border-b border-line">
               {[
-                { id: "sale", label: "Best fits", icon: "list", count: saleCount, pending: listingsLoading || scoring, failed: Boolean(listingsError) },
+                { id: "sale", label: "Best fits", icon: "list", count: saleCount, pending: listingsLoading, failed: Boolean(listingsError) },
                 !noMapped && { id: "mapped", label: "Other matching land", short: "Other land", icon: "map", count: shown.length, pending: loading, failed: Boolean(error) },
               ].filter(Boolean).map((t) => (
                 <button
@@ -622,17 +733,20 @@ export default function LandSearch() {
             <BestFitsPanel
               data={listings}
               ranked={ranked}
-              scoring={scoring}
+              stage={stage}
               scoreError={scoreError}
               tokens={tokens}
               criteria={criteria}
               loading={listingsLoading}
               error={listingsError}
-              onRetry={() => loadListings(listingsSearch.loc, listingsSearch.landTypes, { fresh: true })}
+              onRetry={() => runSearch(listingsSearch.loc, listingsSearch.landTypes, criteria, { fresh: true })}
               placeName={searchedPlace}
               channel={channel}
               setChannel={setChannel}
-              why={weak && <WhyNoFit rows={scoredRows} criteria={criteria} search={listingsSearch} placeName={searchedPlace} onRefine={refine} />}
+              sort={sort}
+              setSort={setSort}
+              onExplain={explainSites}
+              why={weak && <WhyNoFit rows={ranked} criteria={criteria} search={listingsSearch} placeName={searchedPlace} onRefine={refine} />}
             />
           </div>
         )}
@@ -673,23 +787,29 @@ const Faint = ({ children }) => <span className="text-ink-faint">{children}</spa
 
 const LOADING_STEPS = ["Searching land listing sites", "Reading listing details", "Evaluating sites against your criteria", "Ranking the shortlist"];
 
-function BestFitsPanel({ data, ranked, scoring, scoreError, tokens, criteria, loading, error, onRetry, placeName, channel, setChannel, why }) {
+function BestFitsPanel({ data, ranked, stage, scoreError, tokens, criteria, loading, error, onRetry, placeName, channel, setChannel, sort, setSort, onExplain, why }) {
   const savedMins = data?.savedAt ? Math.max(1, Math.round((Date.now() - data.savedAt) / 60000)) : null;
-  const all = data?.listings || [];
-  const channels = (data?.channels || []).filter((c) => c.count > 0);
-  const rows = channel === "all" ? ranked : ranked.filter((l) => listedOn(l, channel));
-  const anyScored = ranked.some((r) => r.score != null);
+  const channels = CHANNELS.map((c) => ({ channel: c.name, count: ranked.filter((l) => listedOn(l, c.name)).length })).filter((c) => c.count > 0);
+  const candidates = channel === "all" ? ranked : ranked.filter((l) => listedOn(l, channel));
+  // Always the best SHOW_TOP, whatever they score. They are picked first; sorting then only reorders those.
+  const shownRows = sortSites(candidates.slice(0, SHOW_TOP), sort);
+  const { value: sortValue, noun: sortNoun } = SORTS[sort];
+  const noFigure = sortValue ? shownRows.filter((r) => sortValue(r) == null).length : 0;
 
-  const waiting = data?.pending?.length ? data.pending : CHANNELS.map((c) => c.name);
-  const waitingText = `Checking ${waiting.join(", ").replace(/, ([^,]*)$/, " and $1")} for land in ${placeName}…`;
-  if (error) return <ErrorBox title="Listing search failed" message={error} onRetry={onRetry} />;
-  if (!data && !loading) return null;
+  // Explain the sites on screen that need it. Failed ones wait for the user to
+  // try again.
+  const toExplain = loading ? [] : shownRows.filter((r) => !r.explained && !r.explainFailed);
+  const explainKey = toExplain.map((r) => r.id).join("\n");
+  useEffect(() => {
+    if (!explainKey) return;
+    const wait = setTimeout(() => onExplain(toExplain), EXPLAIN_DELAY_MS);
+    return () => clearTimeout(wait);
+  }, [explainKey, criteria]);
 
-  // Until the first scores arrive, show progress and placeholder cards.
-  if (all.length === 0 && loading) return <Progress step={0} text={`${waitingText} This can take a couple of minutes.`} />;
-  if (all.length > 0 && !anyScored && (loading || scoring)) {
-    return <Progress step={loading ? 1 : 2} text={loading ? waitingText : `Evaluating ${all.length} sites against your criteria…`} />;
-  }
+  if (error) return <ErrorBox title="Search failed" message={error} onRetry={onRetry} />;
+  // Nothing is shown until every site is rated, so the list never changes.
+  if (loading) return <Progress step={stage.step} text={stage.text} />;
+  if (!data) return null;
 
   return (
     <section>
@@ -698,23 +818,41 @@ function BestFitsPanel({ data, ranked, scoring, scoreError, tokens, criteria, lo
         <span className="font-semibold text-ink">{criteria?.purpose || "your project"}</span>. Select a site name to open its listing.
       </p>
 
-      {channels.length > 1 && (
-        <div className="mt-3 flex flex-wrap gap-1.5">
-          {[{ channel: "all", count: all.length }, ...channels].map((c) => (
-            <button
-              key={c.channel}
-              type="button"
-              onClick={() => setChannel(c.channel)}
-              aria-pressed={channel === c.channel}
-              className={`rounded-full border px-3 py-1 text-xs font-medium ${
-                channel === c.channel ? "border-primary bg-primary text-on-primary" : "border-line bg-surface text-ink-soft hover:border-primary"
-              }`}
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
+        {channels.length > 1 && (
+          <div className="flex flex-wrap gap-1.5">
+            {[{ channel: "all", count: ranked.length }, ...channels].map((c) => (
+              <button
+                key={c.channel}
+                type="button"
+                onClick={() => setChannel(c.channel)}
+                aria-pressed={channel === c.channel}
+                className={`rounded-full border px-3 py-1 text-xs font-medium ${
+                  channel === c.channel ? "border-primary bg-primary text-on-primary" : "border-line bg-surface text-ink-soft hover:border-primary"
+                }`}
+              >
+                {c.channel === "all" ? "All sources" : c.channel} · {c.count}
+              </button>
+            ))}
+          </div>
+        )}
+        {ranked.length > 1 && (
+          <label className="flex items-center gap-2 text-xs font-medium text-ink-soft sm:ml-auto">
+            Sort by
+            <select
+              value={sort}
+              onChange={(e) => setSort(e.target.value)}
+              className="rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[13px] text-ink outline-none focus:border-primary focus:ring-4 focus:ring-primary/20"
             >
-              {c.channel === "all" ? "All sources" : c.channel} · {c.count}
-            </button>
-          ))}
-        </div>
-      )}
+              {Object.entries(SORTS).map(([key, s]) => (
+                <option key={key} value={key}>
+                  {s.label}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+      </div>
 
       {savedMins && (
         <p className="mt-2 text-xs text-ink-faint">
@@ -725,54 +863,50 @@ function BestFitsPanel({ data, ranked, scoring, scoreError, tokens, criteria, lo
         </p>
       )}
 
-      {loading ? (
-        <p className="mt-2 flex items-center gap-2 text-xs text-ink-faint">
-          <Spinner className="h-3.5 w-3.5" /> Still {waitingText.charAt(0).toLowerCase() + waitingText.slice(1)}
-        </p>
-      ) : scoring ? (
-        <p className="mt-2 flex items-center gap-2 text-xs text-ink-faint">
-          <Spinner className="h-3.5 w-3.5" /> Scoring new sites against your criteria; the order will update.
-        </p>
-      ) : data?.scraping?.length > 0 && (
-        <p className="mt-2 flex items-center gap-2 text-xs text-ink-faint">
-          <Spinner className="h-3.5 w-3.5" /> Looking for more on {data.scraping.join(" and ")}; this list will update.
+      {why}
+
+      {data.unread?.length > 0 && (
+        <p className="mt-2 text-xs text-ink-faint">
+          Could not search {listNames(data.unread.map((u) => u.channel))} this time: {[...new Set(data.unread.map((u) => u.error))].join("; ")}.
         </p>
       )}
-
-      {why}
 
       {scoreError && (
         <div className="mt-3">
-          <ErrorBox title="Some sites could not be scored" message={scoreError} />
+          <ErrorBox title="Some sites are missing from this ranking" message={scoreError} />
         </div>
       )}
 
-      {all.length === 0 ? (
+      {ranked.length === 0 ? (
         <div className="mt-4">
           <EmptyState title="No sites found" body="None of the listing sites returned land here. Try the city name or a nearby larger city." />
         </div>
       ) : (
         <div className="mt-4 grid gap-3">
-          {rows.slice(0, SHOW_TOP).map((item, i) => {
-            const scored = item.score != null;
-            return (
-              <ResultCard
-                key={item.id}
-                item={item}
-                index={i}
-                rank={scored ? ranked.indexOf(item) + 1 : null}
-                top={scored && ranked[0] === item}
-                place={placeName}
-                status={item.failed ? "failed" : "scoring"}
-              />
-            );
-          })}
+          {shownRows.map((item, i) => (
+            <ResultCard
+              key={item.id}
+              item={item}
+              index={i}
+              rank={ranked.indexOf(item) + 1}
+              top={ranked[0] === item}
+              place={townOf(item.title) || placeName}
+              onExplain={() => onExplain([item])}
+            />
+          ))}
         </div>
       )}
 
-      {rows.length > SHOW_TOP && (
+      {candidates.length > 0 && (
         <p className="mt-3 text-center text-xs text-ink-faint">
-          Showing the top {SHOW_TOP} of {rows.length} sites{channel === "all" ? "" : ` on ${channel}`}.
+          {candidates.length > SHOW_TOP ? `The best ${SHOW_TOP} of ${candidates.length} rated sites` : `${candidates.length} rated ${candidates.length === 1 ? "site" : "sites"}`}
+          {channel === "all" ? "" : ` on ${channel}`}.
+        </p>
+      )}
+
+      {noFigure > 0 && (
+        <p className="mt-3 text-center text-xs text-ink-faint">
+          {noFigure} {noFigure === 1 ? "site does" : "sites do"} not give a {sortNoun} and {noFigure === 1 ? "is" : "are"} listed last.
         </p>
       )}
 
@@ -830,7 +964,7 @@ function WhyNoFit({ rows, criteria, search, placeName, onRefine }) {
   if (loc?.city && loc.county && loc.county !== loc.city) {
     fixes.push({
       label: `Search all of ${loc.county}`,
-      run: () => onRefine({ loc: { ...loc, city: null, kind: "county", name: [loc.county, loc.state, "United States"].filter(Boolean).join(", ") } }),
+      run: () => onRefine({ loc: { ...loc, city: null, kind: "county", name: [loc.county, loc.state, loc.country === "ca" ? "Canada" : "United States"].filter(Boolean).join(", ") } }),
     });
   }
   if (min && small >= n / 2) {

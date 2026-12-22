@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { Icon, Spinner } from "@/components/ui";
+import { pricePerSqft } from "@/lib/siteSort";
 
 export function clampScore(score) {
   return Math.max(0, Math.min(100, Math.round(Number(score) || 0)));
@@ -26,12 +27,10 @@ export function fitLevel(score) {
       score: "text-orange-500",
     };
   }
+  // No label: the score speaks for itself.
   return {
-    label: "Poor fit",
-    heading: "Closest match · not a fit",
     stripe: "bg-rose-500",
     bar: "bg-rose-500",
-    chip: "bg-rose-50 text-rose-700 ring-rose-600/20",
     score: "text-rose-500",
   };
 }
@@ -80,8 +79,9 @@ const CHECK_TONES = {
   poor: { mark: "✕", cls: "bg-rose-50 text-rose-700 ring-rose-600/20" },
 };
 
-// The AI's verdict: four checks, a summary, and what fits / what to watch.
-function FitDetails({ item }) {
+// The AI's verdict: its checks, then (written later, once the site is on screen)
+// a summary and what fits / what to watch.
+function FitDetails({ item, onExplain }) {
   const [open, setOpen] = useState(false);
   const pros = item.pros || [];
   const concerns = item.concerns || [];
@@ -90,11 +90,11 @@ function FitDetails({ item }) {
     <div>
       {item.checks && (
         <div className="mb-2 flex flex-wrap gap-1">
-          {Object.entries(CHECK_LABELS).map(([k, label]) => {
-            const tone = CHECK_TONES[item.checks[k]] || CHECK_TONES.unclear;
+          {Object.entries(CHECK_LABELS).filter(([k]) => item.checks[k]).map(([k, label]) => {
+            const tone = CHECK_TONES[item.checks[k]];
             const note = item.notes?.[k];
             return (
-              <span key={k} title={`${label}: ${item.checks[k] || "unclear"}`} className={`rounded-md px-1.5 py-0.5 text-[11px] ring-1 ring-inset ${tone.cls}`}>
+              <span key={k} title={`${label}: ${item.checks[k]}`} className={`rounded-md px-1.5 py-0.5 text-[11px] ring-1 ring-inset ${tone.cls}`}>
                 <span className="font-semibold">
                   {tone.mark} {label}
                 </span>
@@ -109,6 +109,19 @@ function FitDetails({ item }) {
           <Icon name="alert" className="h-3.5 w-3.5" /> {item.capped}
         </p>
       )}
+      {!item.explained &&
+        (item.explainFailed ? (
+          <p className="text-sm text-ink-faint">
+            The explanation could not be written.{" "}
+            <button type="button" onClick={onExplain} className="font-semibold text-primary-ink hover:underline">
+              Try again
+            </button>
+          </p>
+        ) : (
+          <p className="flex items-center gap-2 text-sm text-ink-faint">
+            <Spinner className="h-3.5 w-3.5" /> Writing the explanation…
+          </p>
+        ))}
       {item.whyItMayFit && <p className="text-sm leading-relaxed text-ink-soft">{item.whyItMayFit}</p>}
       {more && open && (
         <div className="mt-2 grid gap-2 text-[13px] sm:grid-cols-2">
@@ -144,20 +157,20 @@ function FitDetails({ item }) {
   );
 }
 
-// One listing as a ranked site. item: a listing row ({ title, url, exactLink,
-// price, size, zoning, channel }) plus its AI result ({ score, whyItMayFit })
-// once scored; status is "scoring" or "failed" until then.
-export function ResultCard({ item, index, rank, top, place, status }) {
-  const scored = item.score != null;
+// One rated listing. item: a listing row ({ title, url, exactLink, price, size,
+// zoning, channel }) plus its AI result ({ score, checks }, then whyItMayFit,
+// pros and concerns once explained).
+export function ResultCard({ item, index, rank, top, place, onExplain }) {
   const score = clampScore(item.score);
-  const fit = scored ? fitLevel(score) : null;
+  const fit = fitLevel(score);
+  const perSqft = pricePerSqft(item);
   return (
     <article
       className={`relative overflow-hidden rounded-xl border bg-surface transition hover:shadow-md ${
         top && score >= 50 ? "border-primary-muted shadow-md ring-1 ring-primary-muted" : "border-line shadow-sm"
       }`}
     >
-      <span className={`absolute inset-y-0 left-0 w-1 ${fit ? fit.stripe : "bg-line"}`} />
+      <span className={`absolute inset-y-0 left-0 w-1 ${fit.stripe}`} />
       <div className="grid gap-4 p-4 pl-5 sm:grid-cols-[150px_minmax(0,1fr)_120px] sm:items-start">
         <div>
           <a href={item.url} target="_blank" rel="noreferrer" className="relative block h-28 overflow-hidden rounded-lg sm:h-24" tabIndex={-1}>
@@ -172,6 +185,12 @@ export function ResultCard({ item, index, rank, top, place, status }) {
           <div className="mt-2 rounded-md bg-muted px-2 py-1.5 text-center">
             <div className="text-[11px] font-semibold uppercase tracking-wider text-ink-faint">Asking price</div>
             <div className={`text-[15px] font-bold tabular-nums ${item.price ? "text-ink" : "text-ink-faint"}`}>{item.price || "Not listed"}</div>
+            {perSqft != null && (
+              <div className="text-xs tabular-nums text-ink-soft">
+                {/C\$|CAD/i.test(item.price) ? "C$" : "$"}
+                {perSqft.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} / sq ft
+              </div>
+            )}
           </div>
           {item.size && (
             <div className="mt-1.5 flex items-center justify-center gap-1.5 rounded-md bg-accent-soft px-2 py-1 text-xs font-semibold text-accent-ink">
@@ -182,12 +201,8 @@ export function ResultCard({ item, index, rank, top, place, status }) {
         </div>
 
         <div className="min-w-0">
-          {top && fit && (
-            <div
-              className={`mb-1 inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wider ${
-                score >= 50 ? "bg-primary text-on-primary" : "bg-muted text-ink-soft ring-1 ring-inset ring-line"
-              }`}
-            >
+          {top && fit.heading && (
+            <div className="mb-1 inline-flex items-center gap-1 rounded-full bg-primary px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wider text-on-primary">
               <Icon name="spark" className="h-3.5 w-3.5" /> {fit.heading}
             </div>
           )}
@@ -220,36 +235,22 @@ export function ResultCard({ item, index, rank, top, place, status }) {
             ))}
             <span className="rounded-md bg-muted px-1.5 py-0.5 font-medium text-ink-soft">Zoning: {item.zoning || "not stated"}</span>
             {item.type && <span className="rounded-md bg-muted px-1.5 py-0.5 font-medium text-ink-soft">{item.type}</span>}
-            {fit && <span className={`rounded-md px-1.5 py-0.5 font-semibold ring-1 ring-inset ${fit.chip}`}>{fit.label}</span>}
+            {fit.label && <span className={`rounded-md px-1.5 py-0.5 font-semibold ring-1 ring-inset ${fit.chip}`}>{fit.label}</span>}
           </div>
           <div className="mt-2.5">
-            {scored ? (
-              <FitDetails item={item} />
-            ) : status === "failed" ? (
-              <p className="text-sm text-ink-faint">Could not be scored against your criteria.</p>
-            ) : (
-              <p className="flex items-center gap-2 text-sm text-ink-faint">
-                <Spinner className="h-3.5 w-3.5" /> Checking against your criteria…
-              </p>
-            )}
+            <FitDetails item={item} onExplain={onExplain} />
           </div>
         </div>
 
         <div className="flex items-center gap-3 border-t border-line pt-3 sm:block sm:border-0 sm:pt-0 sm:text-right">
           <div className="text-[11px] font-semibold uppercase tracking-wider text-ink-faint">Match</div>
-          {scored ? (
-            <>
-              <div className={`text-2xl font-bold tabular-nums ${fit.score}`}>
-                {score}
-                <span className="text-sm font-medium text-ink-faint">/100</span>
-              </div>
-              <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-muted sm:mt-2">
-                <div className={`h-full rounded-full ${fit.bar} transition-all duration-700`} style={{ width: `${score}%` }} />
-              </div>
-            </>
-          ) : (
-            <div className="text-2xl font-bold text-ink-faint">–</div>
-          )}
+          <div className={`text-2xl font-bold tabular-nums ${fit.score}`}>
+            {score}
+            <span className="text-sm font-medium text-ink-faint">/100</span>
+          </div>
+          <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-muted sm:mt-2">
+            <div className={`h-full rounded-full ${fit.bar} transition-all duration-700`} style={{ width: `${score}%` }} />
+          </div>
         </div>
       </div>
     </article>
