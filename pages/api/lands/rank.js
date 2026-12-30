@@ -31,16 +31,18 @@ function brief({ purpose, preferences, place }) {
   return `You are a commercial real estate site-selection analyst screening land for a client.
 
 Intended use: ${purpose}
-Client's site criteria: ${preferences}
-Area searched: ${place || "not given"}`;
+Client's site criteria: ${preferences}${place ? `\nArea searched: ${place}` : ""}`;
 }
 
-const scorePrompt = (search, rows) => `
-${brief(search)}
+// Scored without the area searched: far-away sites are already left out by
+// distance, and naming the area made the model mark down good sites in the towns
+// around it, by up to 60 points.
+const scorePrompt = ({ purpose, preferences }, rows) => `
+${brief({ purpose, preferences })}
 
 Step 1 (think, do not output): work out what a good site for this use normally needs: typical lot size range, suitable zoning or land type, road frontage / visibility / access, and anything that rules a site out (e.g. a residential homesite or farmland for a drive-thru).
 Step 2: judge EVERY listing below on four checks, using its title/address, size, price, zoning, type, details and link:
-  - size: does the lot size suit the use and the client's minimum? (also too large can be poor: paying for land the use does not need)
+  - size: does the lot size suit the use and the client's minimum? A lot that meets the client's minimum is good, however large, unless it is over a maximum they gave. Only if they gave no size at all can a lot be too large for the use.
   - zoning: does the zoning, or failing that the property type / link, suit the use?
   - location: does the address suggest a suitable road or area (major road, highway, interstate, pike, boulevard, commercial corridor vs. a quiet residential street or rural road)?
   - price: is the asking price reasonable for the size and use? "unclear" if no price.
