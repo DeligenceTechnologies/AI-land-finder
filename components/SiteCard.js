@@ -152,7 +152,7 @@ function FitDetails({ item, onExplain }) {
           {open ? "Hide details" : `Show what fits and what to check (${pros.length + concerns.length})`}
         </button>
       )}
-      {item.details && open && <p className="mt-2 border-l-2 border-line pl-2 text-xs italic text-ink-faint">From the listing: {item.details}</p>}
+      {item.details && open && <p className="mt-2 border-l-2 border-line pl-2 text-xs italic text-ink-faint">{item.detailsFrom || "From the listing"}: {item.details}</p>}
     </div>
   );
 }
@@ -183,7 +183,7 @@ export function ResultCard({ item, index, rank, top, place, onExplain }) {
           </a>
           {/* Asking price and size, under the site plan */}
           <div className="mt-2 rounded-md bg-muted px-2 py-1.5 text-center">
-            <div className="text-[11px] font-semibold uppercase tracking-wider text-ink-faint">Asking price</div>
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-ink-faint">{item.priceLabel || "Asking price"}</div>
             <div className={`text-[15px] font-bold tabular-nums ${item.price ? "text-ink" : "text-ink-faint"}`}>{item.price || "Not listed"}</div>
             {perSqft != null && (
               <div className="text-xs tabular-nums text-ink-soft">

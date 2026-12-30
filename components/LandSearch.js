@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { LAND_TYPES, parcelLinks } from "@/lib/landSearch";
 import { EmptyState, Icon, Spinner } from "@/components/ui";
-import { CHANNELS, channelsIn, listedOn, mergeListings, townOf } from "@/lib/listingMerge";
+import { CHANNELS, channelsIn, listedOn, mergeListings, sameAddress, townOf } from "@/lib/listingMerge";
 import { ResultCard, SkeletonCard, clampScore } from "@/components/SiteCard";
 import { parseAcres, parseMaxAcres, parseMinAcres, roundAcres, tooSmall, withMinAcres } from "@/lib/landSize";
 import { SORTS, sortSites } from "@/lib/siteSort";
@@ -14,7 +14,7 @@ const CHECK_EVERY_MS = 5000;
 const SCORE_BATCH = 10;
 // Explanations are long, so smaller batches appear sooner.
 const EXPLAIN_BATCH = 5;
-const failure = (e) => (e instanceof TypeError ? "The connection dropped" : e.message || "Search failed");
+export const failure = (e) => (e instanceof TypeError ? "The connection dropped" : e.message || "Search failed");
 // A finished search is saved in the browser and reused for the same place and
 // land types (listings) or the same criteria (scores) for 30 minutes, because
 // the listing sites answer differently on every search.
@@ -44,15 +44,43 @@ function save(key, value, at = Date.now()) {
   }
 }
 
-// "v4": scores saved before explanations became a separate step are not reused.
-const scoresKey = (c) => storeKey("scores-v4", c.place, c.purpose, c.preferences);
+// "v5": scores saved before the area was left out of the scoring are not reused.
+const SCORES = "scores-v5";
+const LISTINGS = "listings-v6";
+const scoresKey = (c) => storeKey(SCORES, c.place, c.purpose, c.preferences);
+// A property already found by a search with the same use and criteria that is
+// still saved: { listing, score }, newest search first, or null. "Check a
+// property" shows it as it is, so both tabs give the same score.
+export function savedSite(address, { purpose, preferences }) {
+  const newest = (name) => {
+    const [start, end] = [`${storeKey(name)}|`, `|${storeKey(purpose, preferences).slice(STORE_PREFIX.length)}`];
+    const found = [];
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (key.startsWith(start) && key.endsWith(end)) found.push(readSaved(key));
+      }
+    } catch {
+      // Storage is blocked: nothing is saved.
+    }
+    return found.filter(Boolean).sort((a, b) => b.at - a.at).map((s) => s.value);
+  };
+  const scores = newest(SCORES);
+  for (const { listings } of newest(LISTINGS)) {
+    for (const listing of withIds(listings)) {
+      const score = sameAddress(listing.title, address) && scores.find((s) => s[listing.id])?.[listing.id];
+      if (score) return { listing, score };
+    }
+  }
+  return null;
+}
 // Wait this long before explaining the sites on screen, so flicking through the
 // sort orders does not pay for each one.
 const EXPLAIN_DELAY_MS = 700;
 
 // One AI request about some listings. Sends short ids, because the model copies
 // "1".."10" back reliably and long URLs not; returns the answers in batch order.
-async function askAi(step, criteria, batch) {
+export async function askAi(step, criteria, batch) {
   const res = await fetch("/api/lands/rank", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -201,15 +229,15 @@ const EXAMPLES = [
   },
 ];
 
-const INPUT_CLASS =
+export const INPUT_CLASS =
   "w-full rounded-lg border border-line bg-surface px-3.5 py-2.5 text-[15px] text-ink placeholder:text-ink-faint outline-none transition focus:border-primary focus:ring-4 focus:ring-primary/20";
 
 // One search: land for sale in a place (from listing sites), each listing
 // scored by AI against the intended use and site criteria, plus land of the
 // chosen types mapped in OpenStreetMap (which may not be for sale).
-export default function LandSearch() {
-  const [purpose, setPurpose] = useState("");
-  const [preferences, setPreferences] = useState("");
+// project: the form values shared with the "Check a property" tab (see pages/index.js).
+export default function LandSearch({ project }) {
+  const { purpose, setPurpose, preferences, setPreferences, location, setLocation, types, setTypes } = project;
   const [criteria, setCriteria] = useState(null);
   const [scores, setScores] = useState({});
   const [scoreError, setScoreError] = useState("");
@@ -220,8 +248,6 @@ export default function LandSearch() {
   const [suggestions, setSuggestions] = useState([]);
   const [searching, setSearching] = useState(false);
   const [locError, setLocError] = useState("");
-  const [location, setLocation] = useState(null);
-  const [types, setTypes] = useState(["vacant", "commercial", "industrial"]);
   const [lands, setLands] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -395,7 +421,7 @@ export default function LandSearch() {
     };
 
     try {
-      const savedKey = storeKey("listings-v6", base.place, base.state, [...landTypes].sort().join(","), criteria.purpose, criteria.preferences);
+      const savedKey = storeKey(LISTINGS, base.place, base.state, [...landTypes].sort().join(","), criteria.purpose, criteria.preferences);
       const saved = !fresh && readSaved(savedKey);
       let found = saved?.value;
       if (!found) {
@@ -766,7 +792,7 @@ function Loading({ text }) {
   );
 }
 
-function ErrorBox({ title, message, onRetry }) {
+export function ErrorBox({ title, message, onRetry }) {
   return (
     <div role="alert" className="flex gap-3 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800">
       <Icon name="alert" className="mt-0.5 h-4 w-4 shrink-0" />
